@@ -203,6 +203,13 @@
 (defmethod mi/preprocess :channel-groups [_ app-conf]
   (ma/fetch-and-pre-assoc :server-groups :set app-conf))
 
+(defn- channel-set-xml
+  "The <set> of channel IDs that /channels/_deploy takes."
+  [channel-ids]
+  (cdx/emit-str
+   (apply cdx/element :set nil
+          (map #(cdx/element :string nil %) channel-ids))))
+
 ;; (defmethod mi/after-push :default [_ app-conf result] (true-200 result))
 (defmethod mi/after-push :configuration-map [_ app-conf result] (null-204 result))
 (defmethod mi/after-push :global-scripts [_ app-conf result] (null-204 result))
@@ -225,7 +232,7 @@
          (mhttp/post-xml
           app-conf
           "/channels/_deploy"
-          (str "<set><string>" (mi/find-id api (:el-loc app-conf)) "</string></set>")
+          (channel-set-xml [(mi/find-id api (:el-loc app-conf))])
           {:returnErrors "true" :debug "false"}
           false)
          (catch Object {:keys [body]}
@@ -248,13 +255,6 @@
 
 (defmethod mi/after-push :alerts [_ app-conf result] (null-204 result))
 (defmethod mi/after-push :server-configuration [_ app-conf result] (null-204 result))
-
-(defn- channel-set-xml
-  "The <set> of channel IDs that /channels/_deploy takes."
-  [channel-ids]
-  (cdx/emit-str
-   (apply cdx/element :set nil
-          (map #(cdx/element :string nil %) channel-ids))))
 
 (defn deploy-all-channels
   "Deploy all collected channels in one API call."
