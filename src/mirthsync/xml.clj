@@ -6,57 +6,118 @@
             [clojure.data.zip.xml :as cdzx]
             [mirthsync.logging :as log]
             [mirthsync.interfaces :as mi])
-  (:import java.io.File
-           javax.xml.transform.OutputKeys
-           (javax.xml.transform.stream StreamResult StreamSource)))
+  (:import java.io.File))
 
 ;; XML 1.0 forbids the C0 control characters other than tab, LF and CR,
-;; even as character references. XML 1.1 allows them as references, and
-;; Mirth serializes a script holding one (for example U+0017) as &#x17;.
-;; Such documents are read as XML 1.1 and written to disk as XML 1.1
-;; with the characters kept as references. A push sends the same
-;; references under an XML 1.0 declaration (see request-str), which is
-;; what the server gave us. Every other document goes through the
-;; XML 1.0 path unchanged.
+;; even as character references, but Mirth serializes a script holding
+;; one (for example U+0017) as &#x17; and reads the same back. The JDK's
+;; XML 1.0 parser rejects such a document. Its XML 1.1 parser accepts it
+;; but corrupts text near its read-buffer boundaries, so it is not used.
+;;
+;; Instead each forbidden character goes through the XML 1.0 parser and
+;; writer as a stand-in: U+FDD0 plus its code point. U+FDD0 to U+FDEF
+;; are noncharacters, which Unicode reserves for a program's internal
+;; use and which should not occur in real text. A document that holds
+;; both a forbidden character and one of those noncharacters is refused,
+;; because the two could not be told apart afterwards. Documents and
+;; elements without forbidden characters never take this path.
 
-(def ^:private restricted-char-ref
-  "A character reference to a C0 control character that XML 1.0 forbids."
-  #"&#(?:[xX]0*(?:[1-8bBcCeEfF]|1[0-9a-fA-F])|0*(?:[1-8]|1[124-9]|2[0-9]|3[01]));")
+(def ^:private restricted-ref-pattern
+  "Matches a character reference to a control character that XML 1.0
+  forbids. The code point is in group 1 (hex) or group 2 (decimal)."
+  "&#(?:x0*([0-8bBcCeEfF]|1[0-9a-fA-F])|0*([0-8]|1[124-9]|2[0-9]|3[01]));")
+
+(def ^:private restricted-char-ref (re-pattern restricted-ref-pattern))
+
+(def ^:private document-token
+  "A CDATA section, comment or processing instruction, or a forbidden
+  reference outside of them. The first three are matched whole so that
+  reference-like text inside them is left alone."
+  (re-pattern (str "(?s)(<!\\[CDATA\\[.*?\\]\\]>|<!--.*?-->|<\\?.*?\\?>)|"
+                   restricted-ref-pattern)))
 
 (def ^:private restricted-char
-  "A raw C0 control character that XML 1.0 forbids."
-  #"[\x{1}-\x{8}\x{B}\x{C}\x{E}-\x{1F}]")
+  "A raw control character that XML 1.0 forbids."
+  #"[\x{0}-\x{8}\x{B}\x{C}\x{E}-\x{1F}]")
 
-(def ^:private xml11-raw-chars
-  "Characters that are legal raw in XML 1.0 but that XML 1.1 either
-  forbids raw (C1 controls) or turns into a line feed (NEL and LINE
-  SEPARATOR). They are turned into references before an XML 1.1 parse
-  so they keep their value."
-  #"[\x{7F}-\x{9F}\x{2028}]")
+(def ^:private stand-in-base 0xFDD0)
+(def ^:private stand-in-char #"[\x{FDD0}-\x{FDEF}]")
+(def ^:private char-ref #"&#(?:x0*([0-9a-fA-F]{1,8})|0*([0-9]{1,10}));")
 
-(def ^:private xml-declaration #"^\s*<\?xml[^>]*\?>")
+(defn- code-point
+  [hex decimal]
+  (if hex (Long/parseLong hex 16) (Long/parseLong decimal)))
 
-(defn- char-ref
-  [^String s]
-  (format "&#x%X;" (.codePointAt s 0)))
+(defn- stand-in
+  [code-point]
+  (str (char (+ stand-in-base code-point))))
 
-(defn- as-xml11
-  "Returns the xml string as an XML 1.1 document that parses to the same
-  content, with raw control characters turned into references."
+(defn- stand-in-conflict
+  []
+  (ex-info (str "This XML holds a control character that XML 1.0 forbids together with a"
+                " Unicode noncharacter between U+FDD0 and U+FDEF. mirthSync cannot"
+                " process the two in one document.")
+           {}))
+
+(defn- encode-text
+  "Swaps the forbidden characters in parsed text for their stand-ins."
+  [^String text]
+  (when (re-find stand-in-char text)
+    (throw (stand-in-conflict)))
+  (str/replace text restricted-char #(stand-in (int (.charAt ^String % 0)))))
+
+(defn- decode-text
+  [^String text]
+  (str/replace text stand-in-char
+               #(str (char (- (int (.charAt ^String % 0)) stand-in-base)))))
+
+(defn- encode-document
+  "Returns the xml string with every reference to a forbidden character
+  swapped for its stand-in."
   [^String x]
-  (str "<?xml version=\"1.1\" encoding=\"UTF-8\"?>"
-       (-> x
-           (str/replace-first xml-declaration "")
-           (str/replace restricted-char char-ref)
-           (str/replace xml11-raw-chars char-ref))))
+  (str/replace x document-token
+               (fn [[token opaque hex decimal]]
+                 (if opaque
+                   token
+                   (stand-in (code-point hex decimal))))))
+
+(defn- holds-stand-in?
+  "True when the xml string holds one of the stand-in characters, raw or
+  as a reference."
+  [^String x]
+  (boolean
+   (or (re-find stand-in-char x)
+       (some (fn [[_ hex decimal]]
+               (<= stand-in-base (code-point hex decimal) (+ stand-in-base 0x1F)))
+             (re-seq char-ref x)))))
+
+(defn- map-text
+  "Applies f to every text node and attribute value of the parsed node,
+  keeping the lazy content lazy. Only strings and elements are handled,
+  which is all the parser returns and all this project builds."
+  [f node]
+  (cond
+    (string? node) (f node)
+    (and (map? node) (contains? node :tag))
+    (-> node
+        (assoc :attrs (reduce-kv (fn [m k v] (assoc m k (if (string? v) (f v) v)))
+                                 (empty (:attrs node))
+                                 (:attrs node)))
+        (assoc :content (map #(map-text f %) (:content node))))
+    :else node))
 
 (defn parse-str
   "Parses a string of xml. A document holding references to control
-  characters that XML 1.0 forbids is parsed as XML 1.1."
+  characters that XML 1.0 forbids is parsed with those characters swapped
+  for stand-ins, which are swapped back in the parsed tree."
   [^String x]
-  (if (re-find restricted-char-ref x)
-    (xml/parse-str (as-xml11 x))
-    (xml/parse-str x)))
+  (let [encoded (if (re-find restricted-char-ref x) (encode-document x) x)]
+    (if (= encoded x)
+      (xml/parse-str x)
+      (do
+        (when (holds-stand-in? x)
+          (throw (stand-in-conflict)))
+        (map-text decode-text (xml/parse-str encoded))))))
 
 (defn- has-restricted-char?
   [node]
@@ -66,31 +127,17 @@
                  (some has-restricted-char? (:content node))))))
 
 (defn indent-str
-  "Indents the xml element as clojure.data.xml/indent-str does. An
-  element holding control characters that XML 1.0 forbids is written as
-  XML 1.1 with those characters as character references, which parse-str
-  reads back unchanged."
+  "Indents the xml element as clojure.data.xml/indent-str does. In an
+  element holding control characters that XML 1.0 forbids, those
+  characters are written as character references (for example &#x17;),
+  the way the server writes them. parse-str reads them back unchanged.
+  The same string serves as a request body."
   [e]
   (if-not (has-restricted-char? e)
     (xml/indent-str e)
-    (let [sw (java.io.StringWriter.)
-          transformer (doto (xml/indenting-transformer)
-                        (.setOutputProperty OutputKeys/VERSION "1.1"))]
-      (.transform transformer
-                  (StreamSource. (java.io.StringReader. ^String (as-xml11 (xml/emit-str e))))
-                  (StreamResult. sw))
-      (str sw))))
-
-(defn request-str
-  "Indents the xml element for a request body. The server's parser
-  rejects an XML 1.1 declaration but accepts the character references
-  that indent-str writes for XML 1.1, as its own responses hold them
-  without a declaration. So the body keeps the references and declares
-  1.0, as every other request body does."
-  [e]
-  (str/replace-first (indent-str e)
-                     "<?xml version=\"1.1\" encoding=\"UTF-8\"?>"
-                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"))
+    (str/replace (xml/indent-str (map-text encode-text e))
+                 stand-in-char
+                 #(format "&#x%x;" (- (int (.charAt ^String % 0)) stand-in-base)))))
 
 (defn to-zip
   "Takes a string of xml and returns an xml zipper"

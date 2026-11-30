@@ -188,13 +188,13 @@
 
 (defmethod mi/push-params :default [_ _] nil)
 (defmethod mi/push-params :code-template-libraries [_ app-conf]
-    {"libraries" (mx/request-str (cz/node (:server-codelibs app-conf)))
+    {"libraries" (mx/indent-str (cz/node (:server-codelibs app-conf)))
      "removedLibraryIds" "<set/>"
      "updatedCodeTemplates" "<list/>"
      "removedCodeTemplateIds" "<set/>"})
 
 (defmethod mi/push-params :channel-groups [_ app-conf]
-  {"channelGroups" (mx/request-str (cz/node (:server-groups app-conf)))
+  {"channelGroups" (mx/indent-str (cz/node (:server-groups app-conf)))
    "removedChannelGroupsIds" "<set/>"})
 
 (defmethod mi/preprocess :default [_ app-conf] app-conf)
