@@ -520,14 +520,10 @@
    [(fn [_] "UndeployScript")
     #(cdzx/xml1-> % (this-tag= :undeployScript))]
 
-   [(fn [loc] (let [name (cdzx/xml1-> loc cz/up cz/up :name cdzx/text)]
-                (str "destinationConnector" (when-not (cs/blank? name)
-                                              (str "-" name)))))
+   [(partial connector-script-name "destinationConnector")
     #(cdzx/xml1-> % (this-tag= :script) [cz/up :properties cz/up :connector])]
 
-   [(fn [loc] (let [name (cdzx/xml1-> loc cz/up cz/up :name cdzx/text)]
-                (str "sourceConnector" (when-not (cs/blank? name)
-                                         (str "-" name)))))
+   [(partial connector-script-name "sourceConnector")
     #(cdzx/xml1-> % (this-tag= :script) [cz/up :properties cz/up :sourceConnector])]
 
    [(fn [loc] (str (connector-script-name "sourceConnector" loc) "-select"))
