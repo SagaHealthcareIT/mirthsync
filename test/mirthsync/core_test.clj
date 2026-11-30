@@ -1,5 +1,6 @@
 (ns mirthsync.core-test
-  (:require [clojure.data.zip.xml :as zx]
+  (:require [clj-http.client :as client]
+            [clojure.data.zip.xml :as zx]
             [clojure.java.io :as io]
             [clojure.test :refer :all]
             [mirthsync.actions :as actions]
@@ -9,7 +10,7 @@
             [mirthsync.interfaces :as mi]
             [mirthsync.logging :as log]
             [mirthsync.xml :as xml]
-            [slingshot.slingshot :refer [throw+]])
+            [slingshot.slingshot :refer [throw+ try+]])
   (:import [java.io StringWriter]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -246,3 +247,100 @@
                (count (filter #(= {:method :put :api :channels} (select-keys % [:method :api]))
                               (:requests result)))))
         (is (= warns? (.contains (str err) "matched no items, so nothing was pushed")))))))
+
+(defn- run-pull
+  "Run a pull with clj-http stubbed, so the real request helpers and
+  main-func handle whatever the stubs throw. Returns the exit code and
+  everything that was logged."
+  [auth-flags flags {:keys [post get]}]
+  (let [out (StringWriter.)]
+    (try
+      (let [exit-code (binding [log/*out-writer* out
+                                log/*err-writer* out]
+                        (with-redefs [client/post (or post (fn [& _] {:status 200 :body ""}))
+                                      client/get (or get (fn [& _] {:status 200 :body "<list/>"}))]
+                          (apply core/main-func
+                                 (concat ["-s" "https://test.invalid/api" "-t" "target/core-test-unused"]
+                                         auth-flags flags ["pull"]))))]
+        {:exit-code exit-code :out (str out)})
+      (finally
+        (log/set-verbosity! 0)))))
+
+(def ^:private password-auth ["-u" "admin" "-p" "test"])
+
+(defn- stack-trace? [^String out]
+  (.contains out "\tat "))
+
+(deftest failed-login-is-explained
+  (testing "Wrong credentials"
+    (let [{:keys [exit-code ^String out]}
+          (run-pull password-auth [] {:post (fn [& _] (throw+ {:status 401 :body "<LoginStatus>\n  <status>FAIL</status>\n  <message>Incorrect &quot;admin&quot; &amp; more</message>\n</LoginStatus>"}))})]
+      (is (= 1 exit-code))
+      (is (.contains out "Login at https://test.invalid/api/users/_login failed with HTTP 401. Check the username and password."))
+      (is (.contains out "The server answered: FAIL Incorrect \"admin\" & more\n"))
+      (is (not (stack-trace? out)))))
+
+  (testing "A login endpoint that does not exist points at the server URL"
+    (doseq [status [404 405]]
+      (let [{:keys [exit-code ^String out]}
+            (run-pull password-auth [] {:post (fn [& _] (throw+ {:status status :body ""}))})]
+        (is (= 1 exit-code))
+        (is (.contains out (str "failed with HTTP " status ". Check the server URL. It normally ends in /api.")))
+        (is (not (.contains out "The server answered")))
+        (is (not (stack-trace? out))))))
+
+  (testing "-v adds the stack trace"
+    (let [{:keys [exit-code ^String out]}
+          (run-pull password-auth ["-v"] {:post (fn [& _] (throw+ {:status 401 :body ""}))})]
+      (is (= 1 exit-code))
+      (is (.contains out "Check the username and password."))
+      (is (stack-trace? out)))))
+
+(deftest failed-request-names-the-request
+  (testing "An expired token is not blamed on the username and password"
+    (let [{:keys [exit-code ^String out]}
+          (run-pull ["--token" "expired"] [] {:get (fn [& _] (throw+ {:status 401 :body ""}))})]
+      (is (= 1 exit-code))
+      (is (re-find #"GET https://test\.invalid/api/\S+ failed with HTTP 401\. The session or token is not valid, or it has expired\." out))
+      (is (not (.contains out "username")))
+      (is (not (stack-trace? out)))))
+
+  (testing "A server error shows the start of the response on one line"
+    (let [{:keys [exit-code ^String out]}
+          (run-pull password-auth [] {:get (fn [& _] (throw+ {:status 500 :body (str "  Unable to\n  read  " (apply str (repeat 400 "x")))}))})]
+      (is (= 1 exit-code))
+      (is (re-find #"GET https://test\.invalid/api/\S+ failed with HTTP 500\.\n" out))
+      (is (.contains out (str "The server answered: Unable to read " (apply str (repeat 285 "x")) "...\n")))
+      (is (not (stack-trace? out))))))
+
+(deftest unexpected-failures-keep-their-stack-trace
+  (testing "An exception that is not a failed request"
+    (let [{:keys [exit-code ^String out]}
+          (run-pull password-auth [] {:post (fn [& _] (throw (IllegalStateException. "boom")))})]
+      (is (= 1 exit-code))
+      (is (.contains out "IllegalStateException: boom"))
+      (is (stack-trace? out))))
+
+  (testing "An exception with no message still says what it was"
+    (let [{:keys [exit-code ^String out]}
+          (run-pull password-auth [] {:post (fn [& _] (throw (NullPointerException.)))})]
+      (is (= 1 exit-code))
+      (is (.contains out "java.lang.NullPointerException"))
+      (is (stack-trace? out))))
+
+  (testing "A :status that is not an HTTP status is not treated as one"
+    (let [{:keys [exit-code ^String out]}
+          (run-pull password-auth [] {:post (fn [& _] (throw (ex-info "odd" {:status :failed})))})]
+      (is (= 1 exit-code))
+      (is (.contains out "odd"))
+      (is (stack-trace? out)))))
+
+(deftest described-failures-still-carry-the-response
+  ;; Callers such as the deploy functions catch a failed request with
+  ;; slingshot and read its :body.
+  (with-redefs [client/post (fn [& _] (throw+ {:status 500 :body "deploy error text"}))]
+    (is (= {:status 500 :body "deploy error text"}
+           (try+
+            (http/post-xml {:server "https://test.invalid/api"} "/channels/_deploy" "<set/>" {} false)
+            (catch Object {:keys [status body]}
+              {:status status :body body}))))))
