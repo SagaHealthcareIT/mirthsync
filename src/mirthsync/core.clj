@@ -71,7 +71,8 @@
         (log/info "Finished!")
         ;; Perform auto-commit after successful operation
         (mgit/auto-commit-after-operation app-conf)
-        (log/spy :trace app-conf)))))
+        (log/trace (log/redact-secrets app-conf))
+        app-conf))))
 
 
 (defn- exit-prep

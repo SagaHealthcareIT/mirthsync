@@ -149,9 +149,9 @@
   app-conf."
   [app-conf apis action]
   (if-let [api (first apis)]
-    (recur (log/spyf "App config post-api: %s" (action (assoc app-conf :api api)))
-           (rest apis)
-           action)
+    (let [app-conf (action (assoc app-conf :api api))]
+      (log/debugf "App config post-api: %s" (log/redact-secrets app-conf))
+      (recur app-conf (rest apis) action))
     app-conf))
 
 (defn apis [{:keys [disk-mode include-configuration-map] :as app-conf}]
