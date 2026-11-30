@@ -170,7 +170,7 @@
                                   (cdx/element :id {} "id")
                                   (cdx/element :preprocessingScript {} (str/replace script "\u0017" "|"))
                                   (cdx/element :postprocessingScript {} (script-text 9000 (inc shift))))]
-      (is (= (cdx/indent-str plain-node) (str/replace written "&#x17;" "|"))
+      (is (= (mx/indent-str plain-node) (str/replace written "&#x17;" "|"))
           (str "written output matches the plain output, shift " shift))
       (is (= script
              (apply str (:content (first (filter #(= :preprocessingScript (:tag %))

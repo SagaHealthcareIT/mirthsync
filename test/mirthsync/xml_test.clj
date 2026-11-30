@@ -301,3 +301,23 @@
       (finally
         (doseq [^java.io.File f (reverse (file-seq target))]
           (.delete f))))))
+
+(deftest characters-above-the-basic-plane-are-written-as-themselves
+  ;; The server keeps only the low 16 bits of a reference such as
+  ;; &#128512; and so stores U+F600 in place of the emoji.
+  (let [emoji "\uD83D\uDE00"
+        cuneiform "\uD808\uDC00"
+        node (cdx/element :channel {:note (str "n" emoji)}
+                          (cdx/element :name {} (str "a " emoji " b " cuneiform " caf\u00e9 &#128512; &amp;"))
+                          (cdx/element :description {} (str emoji "\u0017" emoji)))
+        written (mx/indent-str node)]
+    (testing "No reference to such a character is written"
+      (is (not (re-find #"&#(?:x[0-9a-fA-F]{5,6}|[0-9]{5,7});" written)))
+      (is (.contains ^String written (str "a " emoji " b " cuneiform)))
+      (is (.contains ^String written (str "note=\"n" emoji "\""))))
+    (testing "Text that only looks like a reference stays escaped"
+      (is (.contains ^String written "&amp;#128512; &amp;amp;")))
+    (testing "Next to a control character"
+      (is (.contains ^String written (str emoji "&#x17;" emoji))))
+    (testing "Reads back to the same element"
+      (is (= node (mx/parse-str written))))))
