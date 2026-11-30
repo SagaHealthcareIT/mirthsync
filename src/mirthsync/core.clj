@@ -89,10 +89,15 @@
                (try
                  (run conf)
                  (catch Exception e
-                   (.printStackTrace e)
+                   ;; A failed request has already been put into words
+                   ;; where it happened, so its stack trace waits for -v.
+                   ;; Anything else is unexpected and always shows it.
+                   (when (or (not (http/described-failure? e))
+                             (pos? (or (:verbosity conf) 0)))
+                     (log/error e))
                    (-> conf
                        (assoc :exit-code 1)
-                       (assoc :exit-msg (.getMessage e)))))
+                       (assoc :exit-msg (or (.getMessage e) (str e))))))
                conf)]
     (exit-prep conf)))
 
