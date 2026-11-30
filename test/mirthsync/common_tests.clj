@@ -468,9 +468,9 @@
 
         ;; Step 3: Undeploy all channels via direct API call
         (when (seq channel-ids)
-          (let [undeploy-xml (apply str "<set>"
-                                   (map #(str "<string>" % "</string>") channel-ids)
-                                   "</set>")]
+          (let [undeploy-xml (str "<set>"
+                                  (apply str (map #(str "<string>" % "</string>") channel-ids))
+                                  "</set>")]
             (let [response (mhttp/with-authentication
                             {:server "https://localhost:8443/api"
                              :username "admin"
@@ -493,6 +493,31 @@
                             "--restrict-to-path" (build-path "Channels" "This is a group")
                             "-u" "admin" "-p" "admin" "-t" baseline-dir
                             "-i" "-f" "--deploy-all" "push")))
+
+        ;; Step 4b: Only the pushed channels may be deployed. An empty or
+        ;; malformed <set> makes the server deploy every channel it has.
+        (let [group-dir (build-path baseline-dir "Channels" "This is a group")
+              group-ids (->> (.listFiles (io/file group-dir))
+                             (filter #(and (.isFile %)
+                                           (str/ends-with? (.getName %) ".xml")
+                                           (not= "index.xml" (.getName %))))
+                             (map #(mi/find-id :channels (mx/to-zip (slurp %))))
+                             set)
+              conf {:server "https://localhost:8443/api"
+                    :username "admin"
+                    :password "admin"
+                    :ignore-cert-warnings true}
+              deployed-ids (->> (mhttp/with-authentication
+                                  conf
+                                  #(mhttp/get-xml conf "/channels/statuses"))
+                                (re-seq #"<channelId>([^<]+)</channelId>")
+                                (map second)
+                                set)]
+          (is (seq group-ids) "The pushed group should hold channels")
+          (is (seq deployed-ids) "--deploy-all should deploy the pushed channels")
+          (is (empty? (remove group-ids deployed-ids))
+              (str "--deploy-all deployed channels that were not pushed: "
+                   (pr-str (remove group-ids deployed-ids)))))
 
         ;; Step 5: Pull channels again to verify they are deployed
         (is (= 0 (main-func "-s" "https://localhost:8443/api"
