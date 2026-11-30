@@ -262,7 +262,8 @@
                           (apply core/main-func
                                  (concat ["-s" "https://test.invalid/api" "-t" "target/core-test-unused"]
                                          auth-flags flags ["pull"]))))]
-        {:exit-code exit-code :out (str out)})
+        ;; the logger ends lines with the platform line separator
+        {:exit-code exit-code :out (.replace (str out) "\r\n" "\n")})
       (finally
         (log/set-verbosity! 0)))))
 
