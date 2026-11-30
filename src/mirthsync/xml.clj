@@ -126,18 +126,38 @@
     (boolean (or (some has-restricted-char? (vals (:attrs node)))
                  (some has-restricted-char? (:content node))))))
 
+(def ^:private astral-char-ref
+  "A character reference to a code point above U+FFFF."
+  #"&#(?:x([0-9a-fA-F]{5,6})|([0-9]{5,7}));")
+
+(defn- astral-refs->chars
+  "The JDK's serializer writes a character above U+FFFF, such as an
+  emoji, as a decimal character reference. That is valid XML, but the
+  Mirth server keeps only the low 16 bits of such a reference and stores
+  a different character. This puts the character itself back, which the
+  server stores correctly and which is also what it sends."
+  [^String s]
+  (str/replace s astral-char-ref
+               (fn [[reference hex decimal]]
+                 (let [cp (code-point hex decimal)]
+                   (if (<= 0x10000 cp 0x10FFFF)
+                     (String. (Character/toChars cp))
+                     reference)))))
+
 (defn indent-str
-  "Indents the xml element as clojure.data.xml/indent-str does. In an
-  element holding control characters that XML 1.0 forbids, those
-  characters are written as character references (for example &#x17;),
-  the way the server writes them. parse-str reads them back unchanged.
-  The same string serves as a request body."
+  "Indents the xml element as clojure.data.xml/indent-str does, except
+  that characters above U+FFFF are written as themselves rather than as
+  character references. In an element holding control characters that
+  XML 1.0 forbids, those characters are written as character references
+  (for example &#x17;), the way the server writes them. parse-str reads
+  them back unchanged. The same string serves as a request body."
   [e]
-  (if-not (has-restricted-char? e)
-    (xml/indent-str e)
-    (str/replace (xml/indent-str (map-text encode-text e))
-                 stand-in-char
-                 #(format "&#x%x;" (- (int (.charAt ^String % 0)) stand-in-base)))))
+  (astral-refs->chars
+   (if-not (has-restricted-char? e)
+     (xml/indent-str e)
+     (str/replace (xml/indent-str (map-text encode-text e))
+                  stand-in-char
+                  #(format "&#x%x;" (- (int (.charAt ^String % 0)) stand-in-base))))))
 
 (defn to-zip
   "Takes a string of xml and returns an xml zipper"
