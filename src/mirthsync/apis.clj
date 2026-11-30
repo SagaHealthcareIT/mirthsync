@@ -203,6 +203,13 @@
 (defmethod mi/preprocess :channel-groups [_ app-conf]
   (ma/fetch-and-pre-assoc :server-groups :set app-conf))
 
+(defn- channel-set-xml
+  "The <set> of channel IDs that /channels/_deploy takes."
+  [channel-ids]
+  (cdx/emit-str
+   (apply cdx/element :set nil
+          (map #(cdx/element :string nil %) channel-ids))))
+
 ;; (defmethod mi/after-push :default [_ app-conf result] (true-200 result))
 (defmethod mi/after-push :configuration-map [_ app-conf result] (null-204 result))
 (defmethod mi/after-push :global-scripts [_ app-conf result] (null-204 result))
@@ -225,7 +232,7 @@
          (mhttp/post-xml
           app-conf
           "/channels/_deploy"
-          (str "<set><string>" (mi/find-id api (:el-loc app-conf)) "</string></set>")
+          (channel-set-xml [(mi/find-id api (:el-loc app-conf))])
           {:returnErrors "true" :debug "false"}
           false)
          (catch Object {:keys [body]}
@@ -256,9 +263,7 @@
     (when (seq channel-ids)
       (log/infof "Deploying %d channels in bulk: %s" (count channel-ids) (pr-str channel-ids))
       (try+
-       (let [channel-set (apply str "<set>"
-                               (map #(str "<string>" % "</string>") channel-ids)
-                               "</set>")]
+       (let [channel-set (channel-set-xml channel-ids)]
          (mhttp/post-xml
           app-conf
           "/channels/_deploy"
@@ -316,9 +321,7 @@
          all-channels (distinct (concat changed-channels new-channels))]
      (if (seq all-channels)
        (do (log/infof "Deploying %d channel(s): %s" (count all-channels) (pr-str all-channels))
-           (let [channel-set (cdx/emit-str
-                              (apply cdx/element :set nil
-                                     (map #(cdx/element :string nil %) all-channels)))]
+           (let [channel-set (channel-set-xml all-channels)]
              (mhttp/post-xml app-conf "/channels/_deploy" channel-set
                              {:returnErrors "true" :debug "false"} false)
              (log/info "Deploy-changed completed successfully")))
