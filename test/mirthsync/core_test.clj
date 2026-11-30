@@ -246,3 +246,19 @@
                (count (filter #(= {:method :put :api :channels} (select-keys % [:method :api]))
                               (:requests result)))))
         (is (= warns? (.contains (str err) "matched no items, so nothing was pushed")))))))
+
+(deftest verbose-output-masks-credentials
+  (doseq [flags [["-v"] ["-v" "-v"]]]
+    (testing (str "push with " flags)
+      (let [out (StringWriter.)
+            result (try
+                     (binding [log/*out-writer* out
+                               log/*err-writer* out]
+                       (run-push {"Channels/Default Group/Channel.xml" channel-xml} flags {}))
+                     (finally
+                       (log/set-verbosity! 0)))
+            logged (str out)]
+        (is (= 0 (:exit-code result)))
+        (is (.contains ^String logged "App config post-api:") "the config is still logged")
+        (is (.contains ^String logged ":password \"***\""))
+        (is (not (.contains ^String logged ":password \"test\"")))))))
