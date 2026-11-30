@@ -188,13 +188,13 @@
 
 (defmethod mi/push-params :default [_ _] nil)
 (defmethod mi/push-params :code-template-libraries [_ app-conf]
-    {"libraries" (cdx/indent-str (cz/node (:server-codelibs app-conf)))
+    {"libraries" (mx/indent-str (cz/node (:server-codelibs app-conf)))
      "removedLibraryIds" "<set/>"
      "updatedCodeTemplates" "<list/>"
      "removedCodeTemplateIds" "<set/>"})
 
 (defmethod mi/push-params :channel-groups [_ app-conf]
-  {"channelGroups" (cdx/indent-str (cz/node (:server-groups app-conf)))
+  {"channelGroups" (mx/indent-str (cz/node (:server-groups app-conf)))
    "removedChannelGroupsIds" "<set/>"})
 
 (defmethod mi/preprocess :default [_ app-conf] app-conf)
@@ -457,7 +457,7 @@
            deconstruction []]
       ;; (log/info (str "tag: " (:tag (cz/node el-loc))))
       (if (cz/end? el-loc)
-        (conj deconstruction [file-path (cdx/indent-str (cz/root el-loc))])
+        (conj deconstruction [file-path (mx/indent-str (cz/root el-loc))])
         (let [[script-name script] (find-name-val el-loc)
               [next-el-loc deconstruction] (if script
                                              (let [script-name (str (mf/safe-name script-name) ".js")]
@@ -587,8 +587,8 @@
                               disk-mode)]
     (case effective-disk-mode
       "groups" (let [index-loc (mx/to-zip (slurp file-path))]
-                 [[file-path (cdx/indent-str (cz/root (mx/add-update-child (cdzx/xml1-> index-loc :channels) el-loc)))]])
-      "items" [[file-path (cdx/indent-str (cz/node el-loc))]]
+                 [[file-path (mx/indent-str (cz/root (mx/add-update-child (cdzx/xml1-> index-loc :channels) el-loc)))]])
+      "items" [[file-path (mx/indent-str (cz/node el-loc))]]
       (deconstruct-node
        file-path
        el-loc
@@ -601,8 +601,8 @@
 (defmethod mi/deconstruct-node :code-templates [{:keys [disk-mode] :as app-conf} file-path el-loc]
   (case disk-mode
     "groups" (let [index-loc (mx/to-zip (slurp file-path))]
-               [[file-path (cdx/indent-str (cz/root (mx/add-update-child (cdzx/xml1-> index-loc :codeTemplates) el-loc)))]])
-    "items" [[file-path (cdx/indent-str (cz/node el-loc))]]
+               [[file-path (mx/indent-str (cz/root (mx/add-update-child (cdzx/xml1-> index-loc :codeTemplates) el-loc)))]])
+    "items" [[file-path (mx/indent-str (cz/node el-loc))]]
     (deconstruct-node
      file-path
      el-loc
@@ -612,7 +612,7 @@
 
 (defmethod mi/deconstruct-node :global-scripts [{:keys [disk-mode] :as app-conf} file-path el-loc]
   (if-not (= disk-mode "code")
-    [[file-path (cdx/indent-str (cz/node el-loc))]]
+    [[file-path (mx/indent-str (cz/node el-loc))]]
     (deconstruct-node
      file-path
      el-loc
@@ -621,7 +621,7 @@
          [(cdzx/text name-loc) (cz/right name-loc)])))))
 
 (defmethod mi/deconstruct-node :default [_ file-path el-loc]
-  [[file-path (cdx/indent-str (cz/node el-loc))]]) ;; just return whole node
+  [[file-path (mx/indent-str (cz/node el-loc))]]) ;; just return whole node
 
 (comment
 

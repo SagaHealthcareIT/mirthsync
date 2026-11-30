@@ -1,7 +1,6 @@
 (ns mirthsync.http-client
   (:require [clj-http.client :as client]
             [clojure.string :as cs]
-            [clojure.data.xml :as xml]
             [mirthsync.logging :as log]
             [clojure.zip :as zip]
             [mirthsync.interfaces :as mi]
@@ -86,7 +85,7 @@
      #(client/put url
                   {:headers (build-headers)
                    :insecure? ignore-cert-warnings
-                   :body (xml/indent-str (zip/node el-loc))
+                   :body (mxml/indent-str (zip/node el-loc))
                    :query-params params
                    :content-type "application/xml"}))))
 
