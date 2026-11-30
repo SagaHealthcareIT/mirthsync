@@ -151,6 +151,22 @@
 (defmacro errorf [fmt & args]
   `(logf :error ~fmt ~@args))
 
+(def ^:private secret-keys #{:password :token})
+
+(defn redact-secrets
+  "Returns the app config with its credentials masked, for logging. The
+  config holds the password or session token for the whole run, and
+  verbose output often ends up in CI logs."
+  [conf]
+  (if (map? conf)
+    (reduce (fn [m k]
+              (if (some? (get m k))
+                (assoc m k "***")
+                m))
+            conf
+            secret-keys)
+    conf))
+
 (defmacro spy
   "Log the value of an expression at the given level (default :debug) and
   return the value."
