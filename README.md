@@ -46,7 +46,7 @@ Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/item
 
 ## Current version
 
-The latest version of mirthSync is "3.9.0". Note the changes below. Version 3 of
+The latest version of mirthSync is "3.10.0". Note the changes below. Version 3 of
 mirthSync changed the layout of the target directory structure. Javascript is
 extracted into separate files and top level channels are now placed in a default
 group directory.
@@ -112,6 +112,19 @@ Names without these characters are unchanged.
   On Windows, Java handles long paths, but Git needs `git config core.longpaths true`.
 
 ## Changes
+
+### 3.10.0
+
+- **`--deploy-all` deploys only the pushed channels** (PR #111, thanks @enricogasparini): since 3.5.0, `--deploy-all` sent the server an empty list of channels, which the server takes to mean every channel. A push limited with `-r` therefore deployed the whole server. It now deploys only the channels that the push sent.
+- **Verbose output no longer shows the password or token** (issue #110, PR #112): with `-v` or higher, the log printed the configuration with the password and the session token in plain text. Both are now masked. Treat logs captured at those levels by earlier versions as holding credentials.
+- **Shorter messages for failed requests** (issue #48, PR #113): a wrong password, a wrong server URL or an expired token printed a long stack trace. mirthSync now prints which request failed, the HTTP status, a hint for the common causes and the start of the server's answer. Add `-v` to see the stack trace. Other failures, such as a refused connection, still print it.
+- **Database Reader and Writer scripts become `.js` files** (issue #65, PR #114): when a Database Reader or Database Writer is set to use JavaScript, its script is now extracted to its own `.js` file, as JavaScript Reader and Writer scripts already are. Connectors that hold SQL are unchanged.
+  - A Database Reader gives `sourceConnector-sourceConnector-select.js` and `sourceConnector-sourceConnector-update.js`. A Database Writer named `Writer` gives `destinationConnector-Writer.js`.
+  - After you upgrade, pull once with `-f`. Without `-f`, the pull writes the new `.js` files but keeps the existing channel XML, which still holds the script, so a push does not read the new files.
+- **Scripts with control characters can be pulled and pushed** (issue #76, PR #115): a script that held a control character such as U+0017 made the whole pull fail with an XML parsing error. Such characters are now kept. In XML files they are written as character references, for example `&#x17;`, the way the server writes them. In `.js` files they are the characters themselves.
+  - A document that holds one of these control characters together with a Unicode noncharacter between U+FDD0 and U+FDEF is refused with an error.
+- **Emoji are no longer changed by a push** (PR #116): a character above U+FFFF, such as an emoji, anywhere in a pushed item was replaced by a different character on the server. This included scripts, because a push sends each script inside its item's XML.
+  - XML files written by a pull now hold such a character as itself where they held a reference such as `&#128512;`. Expect a one-time change in version control for files that contain one.
 
 ### 3.9.0
 
