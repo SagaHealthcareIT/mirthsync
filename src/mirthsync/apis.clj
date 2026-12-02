@@ -81,9 +81,13 @@
        ".xml"))
 
 (defn- unexpected-response
+  "Warns about a response that is not what a successful save looks
+  like. The body can be a serialized Java exception, so only what it
+  says is shown. check-results logs the whole response at debug level."
   [r]
   (log/warn "An unexpected response was received from the server...")
-  (log/warnf "Status: %s, Phrase: %s, Body: %s" (:status r) (:reason-phrase r) (:body r)))
+  (log/warnf "Status: %s, Phrase: %s, Body: %s" (:status r) (:reason-phrase r)
+             (mhttp/body-excerpt (:body r))))
 
 (defn- check-results
   "Ensures the result satisfies the predicates. If not, a warning is logged."
@@ -203,6 +207,16 @@
 (defmethod mi/preprocess :channel-groups [_ app-conf]
   (ma/fetch-and-pre-assoc :server-groups :set app-conf))
 
+(defn- deploy-failure
+  "What to log for a deployment that failed, from slingshot's throw
+  context: the failed request in words, which hold what the server said
+  about it. The server's whole answer, a serialized Java exception, is
+  logged at debug level, which -v shows."
+  [what {:keys [message object]}]
+  (when (string? (:body object))
+    (log/debug (str "The server's whole answer:\n" (:body object))))
+  (str what "\n" message))
+
 (defn- channel-set-xml
   "The <set> of channel IDs that /channels/_deploy takes."
   [channel-ids]
@@ -235,9 +249,8 @@
           (channel-set-xml [(mi/find-id api (:el-loc app-conf))])
           {:returnErrors "true" :debug "false"}
           false)
-         (catch Object {:keys [body]}
-           (log/warn (str "There was an error deploying the channel.
-" body))))
+         (catch Object _
+           (log/warn (deploy-failure "There was an error deploying the channel." &throw-context))))
 
         (:deploy-all app-conf)
         (let [channel-id (mi/find-id api (:el-loc app-conf))]
@@ -271,8 +284,8 @@
           {:returnErrors "true" :debug "false"}
           false)
          (log/info "Bulk channel deployment completed successfully"))
-       (catch Object {:keys [body]}
-         (log/error (str "Error during bulk channel deployment: " body))
+       (catch Object _
+         (log/error (deploy-failure "Error during bulk channel deployment:" &throw-context))
          false)))))
 
 (defn deploy-changed-channels
@@ -326,8 +339,8 @@
                              {:returnErrors "true" :debug "false"} false)
              (log/info "Deploy-changed completed successfully")))
        (log/info "No channels have pending deployment changes")))
-   (catch Object {:keys [body]}
-     (log/error (str "Error during deploy-changed: " body))
+   (catch Object _
+     (log/error (deploy-failure "Error during deploy-changed:" &throw-context))
      false)))
 
 (defmethod mi/pre-node-action :default [_ app-conf] app-conf)

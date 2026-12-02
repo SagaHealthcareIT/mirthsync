@@ -12,29 +12,57 @@
   []
   {:x-requested-with "XMLHttpRequest"})
 
-(defn- body-excerpt
-  "The start of a response body as one line of plain text, or nil when
-  there is nothing readable to show. The server answers with XML or an
-  HTML error page, so tags are dropped and the basic entities resolved."
+(defn- unescape
+  "Resolves the basic XML entities."
+  [text]
+  (cs/replace text #"&(quot|apos|lt|gt|amp);"
+              (comp {"quot" "\"" "apos" "'" "lt" "<" "gt" ">" "amp" "&"} second)))
+
+(defn- cut
+  "The start of text, with ... when some of it was left out."
+  [text limit]
+  (if (> (count text) limit)
+    (str (subs text 0 limit) "...")
+    text))
+
+(defn- exception-messages
+  "The messages of a Java exception that the server serialized as XML,
+  or nil when the body is not one. Such a body runs to hundreds of
+  kilobytes of stack traces and internal state. The parts written for a
+  person are its detailMessage elements (what failed, then each cause),
+  so only those are kept, each one once."
+  [body]
+  (when-let [messages (->> (re-seq #"(?s)<detailMessage(?:\s[^>]*)?>(.*?)</detailMessage>" body)
+                           (map (comp cs/trim unescape second))
+                           (remove cs/blank?)
+                           distinct
+                           seq)]
+    (let [lines (map #(cut % 300) (cs/split-lines (cs/join "\n" messages)))]
+      (cs/join "\n" (if (> (count lines) 40)
+                      (concat (take 40 lines) ["..."])
+                      lines)))))
+
+(defn body-excerpt
+  "What a response body says, short enough to print, or nil when there
+  is nothing readable to show. A serialized Java exception is reduced
+  to its messages. Anything else is XML or an HTML error page, so its
+  tags are dropped and the start of it kept as one line."
   [body]
   (when (string? body)
-    (let [text (-> body
-                   (cs/replace #"<[^>]*>" " ")
-                   (cs/replace #"&(quot|apos|lt|gt|amp);"
-                               (comp {"quot" "\"" "apos" "'" "lt" "<" "gt" ">" "amp" "&"} second))
-                   (cs/replace #"\s+" " ")
-                   cs/trim)]
-      (when-not (cs/blank? text)
-        (if (> (count text) 300)
-          (str (subs text 0 300) "...")
-          text)))))
+    (or (exception-messages body)
+        (let [text (-> body
+                       (cs/replace #"<[^>]*>" " ")
+                       unescape
+                       (cs/replace #"\s+" " ")
+                       cs/trim)]
+          (when-not (cs/blank? text)
+            (cut text 300))))))
 
 (defn- describing-failure
   "Calls f, which makes one request. A response with a failure status is
   rethrown with a message that says what was being done, built by
   (describe status). The response map stays the ex-data, so callers that
-  catch it still see :status and :body, and ::described marks it as a
-  failure that needs no stack trace to be understood."
+  catch it still see :status and :body."
   [describe f]
   (try
     (f)
@@ -44,14 +72,9 @@
           (throw (ex-info (str (describe status)
                                (when-let [excerpt (body-excerpt body)]
                                  (str "\nThe server answered: " excerpt)))
-                          (assoc response ::described true)
+                          response
                           e))
           (throw e))))))
-
-(defn described-failure?
-  "True for a failed request that describing-failure has put into words."
-  [e]
-  (true? (::described (ex-data e))))
 
 (defn- request-failure
   "Describes a failed request made after authentication."
