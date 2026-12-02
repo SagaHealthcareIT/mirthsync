@@ -82,6 +82,17 @@
     (log/info exit-msg))
   exit-code)
 
+(defn- failure-message
+  "What to say about a failure besides its stack trace. An ex-info is
+  one of ours and its message is a sentence. Any other exception is
+  unexpected, and its message alone can be a bare host name or nothing,
+  so it is shown with its class and, when the stack trace was not
+  printed, a pointer to -v."
+  [^Exception e verbose?]
+  (if (instance? clojure.lang.ExceptionInfo e)
+    (or (.getMessage e) (str e))
+    (str e (when-not verbose? "\nRun again with -v for the stack trace."))))
+
 (defn main-func
   [& args]
   (let [conf (cli/config args)
@@ -89,15 +100,13 @@
                (try
                  (run conf)
                  (catch Exception e
-                   ;; A failed request has already been put into words
-                   ;; where it happened, so its stack trace waits for -v.
-                   ;; Anything else is unexpected and always shows it.
-                   (when (or (not (http/described-failure? e))
-                             (pos? (or (:verbosity conf) 0)))
-                     (log/error e))
-                   (-> conf
-                       (assoc :exit-code 1)
-                       (assoc :exit-msg (or (.getMessage e) (str e))))))
+                   ;; The stack trace waits for -v, whatever failed.
+                   (let [verbose? (pos? (or (:verbosity conf) 0))]
+                     (when verbose?
+                       (log/error e))
+                     (-> conf
+                         (assoc :exit-code 1)
+                         (assoc :exit-msg (failure-message e verbose?))))))
                conf)]
     (exit-prep conf)))
 

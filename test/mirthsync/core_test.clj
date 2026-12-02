@@ -32,7 +32,7 @@
 
 (defn- run-push
   "Exercise CLI parsing, file selection, uploads, and deployment with HTTP stubs."
-  [files flags {:keys [fail-at responses statuses action]
+  [files flags {:keys [fail-at fail-body responses statuses action]
                 :or {responses {} statuses changed-status-xml action "push"}}]
   (let [target (.toFile (Files/createTempDirectory "mirthsync-core-test-" (make-array FileAttribute 0)))
         requests (atom [])
@@ -41,7 +41,12 @@
         upload actions/upload
         fail! (fn [stage]
                 (when (= fail-at stage)
-                  (throw+ {:status 500 :body (str "Failure at " (name stage))})))
+                  (throw+ {:status 500 :body (or fail-body (str "Failure at " (name stage)))})))
+        ;; A failed request reaches its caller the way the real helpers
+        ;; throw it: described, with the response as ex-data.
+        described (fn [method path f]
+                    (#'http/describing-failure
+                     (#'http/request-failure method (str "https://test.invalid/api" path)) f))
         response (fn [api]
                    (get responses api
                         (case api
@@ -72,9 +77,11 @@
                                    (response (:api conf)))
                     http/post-xml (fn [conf path body _ _]
                                     (swap! requests conj {:method :post :path path :body body})
-                                    (if (= path "/channels/_deploy")
-                                      (do (fail! :deployment) {:status 204 :body nil})
-                                      (do (fail! :save) (response (:api conf)))))
+                                    (described
+                                     "POST" path
+                                     #(if (= path "/channels/_deploy")
+                                        (do (fail! :deployment) {:status 204 :body nil})
+                                        (do (fail! :save) (response (:api conf))))))
                     git/auto-commit-after-operation (fn [conf] (swap! commits conj conf))]
         {:exit-code (apply core/main-func
                            (concat ["-s" "https://test.invalid/api" "-u" "admin" "-p" "test"
@@ -314,27 +321,36 @@
       (is (.contains out (str "The server answered: Unable to read " (apply str (repeat 285 "x")) "...\n")))
       (is (not (stack-trace? out))))))
 
-(deftest unexpected-failures-keep-their-stack-trace
-  (testing "An exception that is not a failed request"
+(deftest stack-traces-wait-for-verbose
+  (testing "An exception that is not a failed request shows its class and message"
     (let [{:keys [exit-code ^String out]}
-          (run-pull password-auth [] {:post (fn [& _] (throw (IllegalStateException. "boom")))})]
+          (run-pull password-auth [] {:post (fn [& _] (throw (java.net.ConnectException. "Connection refused")))})]
       (is (= 1 exit-code))
-      (is (.contains out "IllegalStateException: boom"))
-      (is (stack-trace? out))))
+      (is (.contains out "java.net.ConnectException: Connection refused\nRun again with -v for the stack trace.\n"))
+      (is (not (stack-trace? out)))))
 
   (testing "An exception with no message still says what it was"
     (let [{:keys [exit-code ^String out]}
           (run-pull password-auth [] {:post (fn [& _] (throw (NullPointerException.)))})]
       (is (= 1 exit-code))
-      (is (.contains out "java.lang.NullPointerException"))
-      (is (stack-trace? out))))
+      (is (.contains out "java.lang.NullPointerException\n"))
+      (is (not (stack-trace? out)))))
 
-  (testing "A :status that is not an HTTP status is not treated as one"
+  (testing "One of our own errors is shown as its message"
     (let [{:keys [exit-code ^String out]}
           (run-pull password-auth [] {:post (fn [& _] (throw (ex-info "odd" {:status :failed})))})]
       (is (= 1 exit-code))
-      (is (.contains out "odd"))
-      (is (stack-trace? out)))))
+      (is (.contains out "odd\n"))
+      (is (not (.contains out "Run again with -v")))
+      (is (not (stack-trace? out)))))
+
+  (testing "-v shows the stack trace"
+    (let [{:keys [exit-code ^String out]}
+          (run-pull password-auth ["-v"] {:post (fn [& _] (throw (IllegalStateException. "boom")))})]
+      (is (= 1 exit-code))
+      (is (.contains out "IllegalStateException: boom"))
+      (is (stack-trace? out))
+      (is (not (.contains out "Run again with -v"))))))
 
 (deftest described-failures-still-carry-the-response
   ;; Callers such as the deploy functions catch a failed request with
@@ -361,3 +377,96 @@
         (is (.contains ^String logged "App config post-api:") "the config is still logged")
         (is (.contains ^String logged ":password \"***\""))
         (is (not (.contains ^String logged ":password \"test\"")))))))
+
+(def ^:private deploy-exception-xml
+  "The shape of the server's answer to a failed deployment: a serialized
+  Java exception, most of it stack traces and interpreter state."
+  (str "<com.mirth.connect.donkey.server.DeployException>\n"
+       "  <detailMessage>Failed to deploy channel channel-1.</detailMessage>\n"
+       "  <cause class=\"com.mirth.connect.server.MirthJavascriptTransformerException\">\n"
+       "    <detailMessage>CHANNEL:\tChannel\nLINE NUMBER:\t99\n"
+       "DETAILS:\tError: &quot;boom&quot; &amp; more</detailMessage>\n"
+       "    <stackTrace>\n"
+       (apply str (repeat 500 "      <trace>org.mozilla.javascript.Interpreter.interpretLoop(Interpreter.java:1233)</trace>\n"))
+       "    </stackTrace>\n"
+       "  </cause>\n"
+       "  <detailMessage>Failed to deploy channel channel-1.</detailMessage>\n"
+       "</com.mirth.connect.donkey.server.DeployException>"))
+
+(defn- run-push-logged
+  "run-push, with everything that was logged under :out."
+  [files flags options]
+  (let [out (StringWriter.)]
+    (try
+      (assoc (log/with-log-writers out out (run-push files flags options))
+             :out (.replace (str out) "\r\n" "\n"))
+      (finally
+        (log/set-verbosity! 0)))))
+
+(deftest failed-deployment-is-reported-briefly
+  (doseq [flags [["--deploy"] ["--deploy-all"] ["--deploy-changed"]]]
+    (testing (str flags)
+      (let [{:keys [^String out]}
+            (run-push-logged {"Channels/Default Group/Channel.xml" channel-xml}
+                             flags {:fail-at :deployment :fail-body deploy-exception-xml})]
+        (is (.contains out "POST https://test.invalid/api/channels/_deploy failed with HTTP 500.\n"))
+        (is (.contains out "The server answered: Failed to deploy channel channel-1.\n"))
+        (is (.contains out "DETAILS:\tError: \"boom\" & more\n"))
+        (is (= 1 (count (re-seq #"Failed to deploy channel channel-1\." out)))
+            "a message the server repeats is shown once")
+        (is (not (.contains out "<trace>")))
+        (is (not (stack-trace? out)))
+        (is (< (count (.split out "\n")) 30)))))
+
+  (testing "-v adds the server's whole answer"
+    (let [{:keys [^String out]}
+          (run-push-logged {"Channels/Default Group/Channel.xml" channel-xml}
+                           ["--deploy-all" "-v"] {:fail-at :deployment :fail-body deploy-exception-xml})]
+      (is (.contains out "<trace>org.mozilla.javascript.Interpreter")))))
+
+(deftest rejected-save-shows-what-the-server-said
+  (let [body (str "<codeTemplateLibrarySaveResult>\n"
+                  "  <overrideNeeded>false</overrideNeeded>\n"
+                  "  <librariesSuccess>false</librariesSuccess>\n"
+                  "  <librariesCause class=\"java.lang.Exception\">\n"
+                  "    <detailMessage>Code Template &quot;null&quot; belongs to more than one library.</detailMessage>\n"
+                  "    <stackTrace>\n"
+                  (apply str (repeat 90 "      <trace>org.glassfish.jersey.server.ServerRuntime$2.run(ServerRuntime.java:326)</trace>\n"))
+                  "    </stackTrace>\n"
+                  "  </librariesCause>\n"
+                  "</codeTemplateLibrarySaveResult>")
+        {:keys [exit-code ^String out]}
+        (run-push-logged {"CodeTemplates/Library/Template.xml" template-xml
+                          "CodeTemplates/Library/index.xml" library-xml}
+                         [] {:responses {:code-template-libraries {:status 200 :body body}}})]
+    (is (= 1 exit-code))
+    (is (.contains out "Body: Code Template \"null\" belongs to more than one library.\n"))
+    (is (not (.contains out "<trace>"))))
+
+  (testing "A short answer is shown whole, element names and all"
+    (let [body "<codeTemplateLibrarySaveResult><overrideNeeded>true</overrideNeeded><librariesSuccess>false</librariesSuccess></codeTemplateLibrarySaveResult>"
+          {:keys [exit-code ^String out]}
+          (run-push-logged {"CodeTemplates/Library/Template.xml" template-xml
+                            "CodeTemplates/Library/index.xml" library-xml}
+                           [] {:responses {:code-template-libraries {:status 200 :body body}}})]
+      (is (= 1 exit-code))
+      (is (.contains out (str "Body: " body "\n"))))))
+
+(deftest server-answers-are-cut-down
+  (let [excerpt http/body-excerpt]
+    (testing "A serialized exception is reduced to its messages, each one once"
+      (is (= "outer\ninner <a> & \"b\""
+             (excerpt (str "<e><detailMessage>outer</detailMessage><cause class=\"x\">"
+                           "<detailMessage class=\"string\">inner &lt;a&gt; &amp; &quot;b&quot;</detailMessage>"
+                           "<stackTrace><trace>x</trace></stackTrace></cause>"
+                           "<detailMessage>outer</detailMessage></e>")))))
+    (testing "A very long line and a very long answer are both cut"
+      (is (= (str (apply str (repeat 300 "x")) "...")
+             (excerpt (str "<detailMessage>" (apply str (repeat 5000 "x")) "</detailMessage>"))))
+      (is (= 41 (count (.split ^String (excerpt (str "<detailMessage>" (apply str (repeat 200 "line\n")) "</detailMessage>"))
+                               "\n")))))
+    (testing "Any other body is one line of text, and an empty one is nothing"
+      (is (= "Unable to read" (excerpt "<html>  Unable to\n read </html>")))
+      (is (nil? (excerpt "")))
+      (is (nil? (excerpt nil))))))
+
