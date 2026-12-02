@@ -241,30 +241,42 @@
 ;; unexpected result. This warning should be enhanced to include a sensible
 ;; message about what happened and possible solutions (Override param). This
 ;; applies to channels and some other entities as well.
+(defn- deploy-channel
+  "Deploys the channel that was just saved. Returns false, after logging
+  what the server said, when it could not be deployed."
+  [api app-conf]
+  (try+
+   (mhttp/post-xml
+    app-conf
+    "/channels/_deploy"
+    (channel-set-xml [(mi/find-id api (:el-loc app-conf))])
+    {:returnErrors "true" :debug "false"}
+    false)
+   true
+   (catch Object _
+     (log/error (deploy-failure "There was an error deploying the channel." &throw-context))
+     false)))
+
 (defmethod mi/after-push :channels [api app-conf result]
   (if (true-200 result)
-    (do
-      (cond
-        (:deploy app-conf)
-        (try+
-         (mhttp/post-xml
-          app-conf
-          "/channels/_deploy"
-          (channel-set-xml [(mi/find-id api (:el-loc app-conf))])
-          {:returnErrors "true" :debug "false"}
-          false)
-         (catch Object _
-           (log/warn (deploy-failure "There was an error deploying the channel." &throw-context))))
+    ;; A channel that is saved but fails to deploy counts as a failed
+    ;; push of that channel, so the command ends with a nonzero exit code.
+    (let [deployed? (cond
+                      (:deploy app-conf)
+                      (deploy-channel api app-conf)
 
-        (:deploy-all app-conf)
-        (let [channel-id (mi/find-id api (:el-loc app-conf))]
-          (log/infof "Collecting channel ID for bulk deployment: %s" channel-id)
-          (swap! (:bulk-deploy-channels app-conf) conj channel-id)))
+                      (:deploy-all app-conf)
+                      (let [channel-id (mi/find-id api (:el-loc app-conf))]
+                        (log/infof "Collecting channel ID for bulk deployment: %s" channel-id)
+                        (swap! (:bulk-deploy-channels app-conf) conj channel-id)
+                        true)
+
+                      :else true)]
       ;; Track pushed channel IDs for --deploy-new
       (when (:pushed-channel-ids app-conf)
         (let [channel-id (mi/find-id api (:el-loc app-conf))]
           (swap! (:pushed-channel-ids app-conf) conj channel-id)))
-      true)
+      deployed?)
     (do (log/error (str "Unable to save the channel."
                         (when-not (app-conf :force) " There may be remote changes or the remote version does not match the local version. If you want to push the local changes anyway you can use the \"-f\" flag to force an overwrite.")))
         false)))

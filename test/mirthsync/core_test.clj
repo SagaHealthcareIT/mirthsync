@@ -470,3 +470,19 @@
       (is (nil? (excerpt "")))
       (is (nil? (excerpt nil))))))
 
+(deftest failed-deploy-fails-the-push
+  (let [files {"Channels/Default Group/One.xml" "<channel><id>channel-1</id><name>One</name></channel>"
+               "Channels/Default Group/Two.xml" "<channel><id>channel-2</id><name>Two</name></channel>"}]
+    (testing "--deploy exits nonzero when a channel does not deploy, after trying the others"
+      (let [result (run-push files ["--deploy"] {:fail-at :deployment})]
+        (is (= 1 (:exit-code result)))
+        (is (= 2 (count (filter #(= {:method :put :api :channels} (select-keys % [:method :api]))
+                                (:requests result))))
+            "both channels are saved")
+        (is (= 2 (count (deploy-requests result))) "and both are sent for deployment")))
+
+    (testing "--deploy exits zero when every channel deploys"
+      (let [result (run-push files ["--deploy"] {})]
+        (is (= 0 (:exit-code result)))
+        (is (= 2 (count (deploy-requests result))))))))
+
