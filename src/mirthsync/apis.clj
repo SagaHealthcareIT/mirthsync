@@ -82,12 +82,16 @@
 
 (defn- unexpected-response
   "Warns about a response that is not what a successful save looks
-  like. The body can be a serialized Java exception, so only what it
-  says is shown. check-results logs the whole response at debug level."
-  [r]
+  like. A short body is shown as it is, since its element names say
+  what was refused. A long one holds a serialized Java exception, so
+  only what that says is shown. check-results logs the whole response
+  at debug level."
+  [{:keys [status reason-phrase body]}]
   (log/warn "An unexpected response was received from the server...")
-  (log/warnf "Status: %s, Phrase: %s, Body: %s" (:status r) (:reason-phrase r)
-             (mhttp/body-excerpt (:body r))))
+  (log/warnf "Status: %s, Phrase: %s, Body: %s" status reason-phrase
+             (if (and (string? body) (> (count body) 500))
+               (mhttp/body-excerpt body)
+               body)))
 
 (defn- check-results
   "Ensures the result satisfies the predicates. If not, a warning is logged."

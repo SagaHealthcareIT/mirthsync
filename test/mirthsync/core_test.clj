@@ -349,7 +349,8 @@
           (run-pull password-auth ["-v"] {:post (fn [& _] (throw (IllegalStateException. "boom")))})]
       (is (= 1 exit-code))
       (is (.contains out "IllegalStateException: boom"))
-      (is (stack-trace? out)))))
+      (is (stack-trace? out))
+      (is (not (.contains out "Run again with -v"))))))
 
 (deftest described-failures-still-carry-the-response
   ;; Callers such as the deploy functions catch a failed request with
@@ -440,7 +441,16 @@
                          [] {:responses {:code-template-libraries {:status 200 :body body}}})]
     (is (= 1 exit-code))
     (is (.contains out "Body: Code Template \"null\" belongs to more than one library.\n"))
-    (is (not (.contains out "<trace>")))))
+    (is (not (.contains out "<trace>"))))
+
+  (testing "A short answer is shown whole, element names and all"
+    (let [body "<codeTemplateLibrarySaveResult><overrideNeeded>true</overrideNeeded><librariesSuccess>false</librariesSuccess></codeTemplateLibrarySaveResult>"
+          {:keys [exit-code ^String out]}
+          (run-push-logged {"CodeTemplates/Library/Template.xml" template-xml
+                            "CodeTemplates/Library/index.xml" library-xml}
+                           [] {:responses {:code-template-libraries {:status 200 :body body}}})]
+      (is (= 1 exit-code))
+      (is (.contains out (str "Body: " body "\n"))))))
 
 (deftest server-answers-are-cut-down
   (let [excerpt http/body-excerpt]
