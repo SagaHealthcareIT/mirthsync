@@ -534,6 +534,10 @@ code templates, template libraries, or a backup with a template section.
 Errors while checking or deploying changed channels return a nonzero exit code
 and skip automatic Git commits.
 
+With `--deploy`, a channel that is saved but fails to deploy counts as a
+failed push: the remaining channels are still pushed and deployed, and the
+command returns a nonzero exit code.
+
 **Performance comparison:**
 - `--deploy`: Each channel is deployed immediately after being saved (N API calls for N channels)
 - `--deploy-all`: All channels are collected during push, then deployed in a single bulk operation (1 API call for all channels)
