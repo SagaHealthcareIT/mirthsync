@@ -18,6 +18,11 @@
            (some #(contains? #{:codeTemplates :codeTemplateLibraries} (:tag %))
                  (:content (cz/node el-loc))))))
 
+(defn push-failed
+  "Marks app-conf as a push that failed in part."
+  [app-conf]
+  (assoc app-conf :exit-code 1 :exit-msg "Failure(s) were encountered during the push"))
+
 (defn- upload-node
   "Extracts the id from the xmlloc using the find-id predicates. PUTs or
   POSTs the params to the location constructed from the base-url,
@@ -32,7 +37,7 @@
       (cond-> app-conf
         (and (:deploy-changed app-conf) (uploads-code-templates? app-conf))
         (assoc :code-templates-pushed true))
-      (assoc app-conf :exit-code 1 :exit-msg "Failure(s) were encountered during the push"))))
+      (push-failed app-conf))))
 
 (defn fetch-and-pre-assoc
   "Fetches the children of the current api from the server. Wraps the
@@ -85,15 +90,25 @@
                     false))
              files)))
 
+(defn source-file
+  "The file an el-loc from file-locs was read from, or nil for any other
+  el-loc."
+  [el-loc]
+  (::source-file (meta el-loc)))
+
 (defn- file-locs
-  "Lazy sequence of el-locs read from files for the current api."
+  "Lazy sequence of el-locs read from files for the current api. Each
+  el-loc carries the file it was read from (see source-file). Zipper moves
+  keep it, since they keep the loc's metadata."
   [{:keys [api] :as app-conf} files]
   (sequence
-   (comp (map #(expand-filerefs %
-                                (mxml/to-zip
-                                 (do
-                                   (log/debugf "\tFile: %s" (.toString ^File %))
-                                   (slurp %)))))
+   (comp (map (fn [^File file]
+                (vary-meta (expand-filerefs file
+                                            (mxml/to-zip
+                                             (do
+                                               (log/debugf "\tFile: %s" (.toString file))
+                                               (slurp file))))
+                           assoc ::source-file file)))
          (filter #(not (mi/should-skip? api % app-conf))))
    files))
 

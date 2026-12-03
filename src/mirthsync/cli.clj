@@ -108,6 +108,16 @@
         saved. After push, any saved channel not found in the dashboard
         statuses (i.e. not currently deployed) will also be deployed."]
 
+   [nil "--update-channel-groups" "Put pushed channels in their folder's group
+        During a push, put each pushed channel in the channel group named by
+        the folder its file is in (Channels/<group>/), and take it out of its
+        other groups, then apply the moves to the local index.xml of the
+        groups it changed. Without -f, a channel whose groups changed on the server
+        since the last pull is left as it is, unless the server has it in no
+        group (a new channel): it is placed, with a warning if its group
+        changed. Items and code disk modes only. Default: false"
+    :default false]
+
    ["-I" "--interactive" "
         Allow for console prompts for user input"]
 

@@ -39,6 +39,10 @@
                            (log/warn "Multiple deploy flags specified. This may cause redundant deployment operations."))
                          (when (and (= "push" action) (:deploy-new app-conf) (not (:deploy-changed app-conf)))
                            (log/warn "--deploy-new has no effect without --deploy-changed"))
+                         (when (and (= "push" action) (:update-channel-groups app-conf)
+                                    (not (#{"items" "code"} (:disk-mode app-conf))))
+                           (log/warn (str "--update-channel-groups has no effect in the "
+                                          (:disk-mode app-conf) " disk mode")))
                          (let [preprocessed-conf (api/iterate-apis app-conf (api/apis app-conf) api/preprocess-api)
                                ;; For pull operations, always capture local files before pull for orphan detection
                                conf-with-pre-pull (if (= "pull" action)
@@ -52,7 +56,17 @@
                                conf-with-tracking (if (and (= "push" action) (:deploy-new conf-with-bulk-deploy) (:deploy-changed conf-with-bulk-deploy))
                                                       (assoc conf-with-bulk-deploy :pushed-channel-ids (atom []))
                                                       conf-with-bulk-deploy)
-                               processed-conf (api/iterate-apis conf-with-tracking (api/apis conf-with-tracking) action-fn)]
+                               ;; With --update-channel-groups, track the group folder of each
+                               ;; saved channel so that the groups follow the folders after the
+                               ;; push. In the backup and groups disk modes a channel's group
+                               ;; comes from the file it is in.
+                               conf-with-folders (if (and (= "push" action)
+                                                          (:update-channel-groups conf-with-tracking)
+                                                          (#{"items" "code"} (:disk-mode conf-with-tracking)))
+                                                   (assoc conf-with-tracking :pushed-channel-folders (atom {}))
+                                                   conf-with-tracking)
+                               processed-conf (api/sync-channel-groups
+                                               (api/iterate-apis conf-with-folders (api/apis conf-with-folders) action-fn))]
                            ;; After push with --deploy-all, deploy all channels
                            (when (and (= "push" action) (:deploy-all processed-conf))
                              (when (false? (api/deploy-all-channels processed-conf))

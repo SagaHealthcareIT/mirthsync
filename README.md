@@ -498,6 +498,43 @@ Pushing a channel group and its channels to a Mirth Connect instance:
 $ java -jar mirthsync-<version>-standalone.jar -s https://otherserver.localhost/api -u admin -p admin push -t ./mirth-config -r "Channels/This is a group"
 ```
 
+By default, a push takes a channel's group from the groups' `index.xml` files
+only. With `--update-channel-groups`, in the `items` and `code` disk modes, a
+pushed channel is also put in the group named by the folder its file is in. To
+add a channel to a group or move it to another one, put its files in that
+group's folder and push it with the flag, alone with `-r` if you like. The
+group's `index.xml` does not need to list it.
+
+```shell
+$ java -jar mirthsync-<version>-standalone.jar -s https://localhost:8443/api -u admin -p admin push -t ./mirth-config --update-channel-groups -r "Channels/This is a group/New Channel"
+```
+
+A channel in
+`Channels/Default Group` is taken out of every group. A folder that matches no
+group on the server leaves the channel's group as it is and logs a warning:
+push the group's `index.xml` first to create the group. So does a folder that
+matches more than one group, such as two groups with the same name, or a group
+named `Default Group`.
+
+Without `-f`, a channel whose groups were changed on the server since the last
+pull, as the `index.xml` files show, is not moved, and a warning says so. Pull
+first, or push with `-f` to move it anyway. A channel that the server has in no
+group, such as a new one, is still put in its folder's group when the local
+`index.xml` files list it there or nowhere, so it can be promoted to another
+server with `-r`. If that group changed on the server since the last pull, a
+warning says so, since someone may have taken the channel out of it there. An
+`index.xml` that cannot be read counts as changed on the server, and a warning
+names it.
+
+Once the groups are saved, the push applies its moves to the local `index.xml`
+of each group it changed, and keeps any other change in those files. The file
+takes the group's new revision when it was up to date. If someone else also
+changed the group on the server since the last pull, it keeps its revision, so
+the next push still notices. The next push, without a pull in between, then
+does not take this push's moves for someone else's, and the changed files can
+be committed with the moved channels. A group with no local `index.xml` is not
+given one.
+
 ### Channel Deployment
 
 mirthSync supports both individual and bulk channel deployment during push operations:
