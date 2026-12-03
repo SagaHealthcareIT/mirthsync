@@ -498,6 +498,14 @@ Pushing a channel group and its channels to a Mirth Connect instance:
 $ java -jar mirthsync-<version>-standalone.jar -s https://otherserver.localhost/api -u admin -p admin push -t ./mirth-config -r "Channels/This is a group"
 ```
 
+A pushed channel is put in the group named by the folder its file is in, in
+the `items` and `code` disk modes. To add a channel to a group or move it to
+another one, put its files in that group's folder and push it, alone with `-r`
+if you like. The group's `index.xml` does not need to list it. A channel in
+`Channels/Default Group` is taken out of every group. A folder that matches no
+group on the server leaves the channel's group as it is and logs a warning:
+push the group's `index.xml` first to create the group.
+
 ### Channel Deployment
 
 mirthSync supports both individual and bulk channel deployment during push operations:

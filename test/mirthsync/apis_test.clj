@@ -568,6 +568,115 @@
         (ct/is (.exists (io/file fpath)))))
     (when (.exists (io/file target)) (cpu/delete-recursive target :allowed-dir "target"))))
 
+(def ^:private regroup-groups-xml
+  "<list>
+     <channelGroup version=\"4.5.2\">
+       <id>lab-id</id><name>Lab</name><revision>3</revision>
+       <channels>
+         <channel version=\"4.5.2\"><id>in-lab</id><revision>0</revision></channel>
+       </channels>
+     </channelGroup>
+     <channelGroup version=\"4.5.2\">
+       <id>weird-id</id><name>a/b: c</name><revision>1</revision>
+       <channels/>
+     </channelGroup>
+     <channelGroup version=\"4.5.2\">
+       <id>bare-id</id><name>Bare</name><revision>1</revision>
+     </channelGroup>
+   </list>")
+
+(defn- regroup-groups []
+  (filter #(= :channelGroup (:tag %)) (cz/children (mx/to-zip regroup-groups-xml))))
+
+(defn- members
+  "Group name -> IDs of the channels it holds."
+  [groups]
+  (into {} (map (fn [group]
+                  (let [loc (cz/xml-zip group)]
+                    [(cdzx/xml1-> loc :name cdzx/text)
+                     (vec (cdzx/xml-> loc :channels :channel :id cdzx/text))])))
+        groups))
+
+(defn- regroup [channel-folders]
+  (#'ma/regroup-channels (regroup-groups) channel-folders))
+
+(ct/deftest regroup-channels-follows-folders
+  (ct/testing "A channel already in its folder's group changes nothing"
+    (let [{:keys [groups moves unknown]} (regroup {"in-lab" {:name "In Lab" :folder "Lab"}})]
+      (ct/is (empty? moves))
+      (ct/is (empty? unknown))
+      (ct/is (= {"Lab" ["in-lab"] "a/b: c" [] "Bare" []} (members groups)))))
+
+  (ct/testing "A new channel is added to its folder's group, with the group's version"
+    (let [{:keys [groups moves]} (regroup {"new" {:name "New" :folder "Lab"}})]
+      (ct/is (= [{:id "new" :name "New" :folder "Lab" :from "Default Group" :to "Lab"}] moves))
+      (ct/is (= ["in-lab" "new"] (get (members groups) "Lab")))
+      (ct/is (= "4.5.2" (-> (cz/xml-zip (first groups))
+                            (cdzx/xml1-> :channels :channel :id (cdzx/text= "new"))
+                            cz/up cz/node :attrs :version)))))
+
+  (ct/testing "A channel moved to another group folder leaves its old group"
+    (let [folder (mf/safe-name "a/b: c")
+          {:keys [groups moves]} (regroup {"in-lab" {:name "In Lab" :folder folder}})]
+      (ct/is (= [["Lab" "a/b: c"]] (map (juxt :from :to) moves)))
+      (ct/is (= {"Lab" [] "a/b: c" ["in-lab"] "Bare" []} (members groups)))))
+
+  (ct/testing "A channel in the Default Group folder leaves every group"
+    (let [{:keys [groups moves]} (regroup {"in-lab" {:name "In Lab" :folder "Default Group"}})]
+      (ct/is (= [["Lab" "Default Group"]] (map (juxt :from :to) moves)))
+      (ct/is (= [] (get (members groups) "Lab")))))
+
+  (ct/testing "A group without a <channels> element gets one"
+    (let [{:keys [groups]} (regroup {"new" {:name "New" :folder "Bare"}})]
+      (ct/is (= ["new"] (get (members groups) "Bare")))))
+
+  (ct/testing "A folder that names no group leaves the channel as it is"
+    (let [{:keys [groups moves unknown]} (regroup {"in-lab" {:name "In Lab" :folder "Nowhere"}})]
+      (ct/is (empty? moves))
+      (ct/is (= [{:name "In Lab" :folder "Nowhere"}] unknown))
+      (ct/is (= ["in-lab"] (get (members groups) "Lab"))))))
+
+(defn- sync-groups
+  "Runs sync-channel-groups with the groups on a stubbed server and returns
+  the resulting app-conf and the POSTs it made."
+  [channel-folders post-response]
+  (let [posts (atom [])
+        app-conf {:server "https://test.invalid/api" :exit-code 0
+                  :pushed-channel-folders (atom channel-folders)}]
+    (with-redefs [mhttp/fetch-all (fn [conf find-elements]
+                                    (ct/is (= :channel-groups (:api conf)))
+                                    (find-elements (mx/to-zip regroup-groups-xml)))
+                  mhttp/post-xml (fn [_ path params query-params multipart?]
+                                   (swap! posts conj [path params query-params multipart?])
+                                   post-response)]
+      [(ma/sync-channel-groups app-conf) @posts])))
+
+(ct/deftest sync-channel-groups-saves-only-moves
+  (ct/testing "Nothing is fetched or saved when no channel was pushed"
+    (with-redefs [mhttp/fetch-all (fn [& _] (throw (Exception. "no fetch expected")))]
+      (ct/is (= {:exit-code 0} (ma/sync-channel-groups {:exit-code 0})))
+      (ct/is (= 0 (:exit-code (ma/sync-channel-groups {:exit-code 0 :pushed-channel-folders (atom {})}))))))
+
+  (ct/testing "No save when every channel is already in its group"
+    (let [[conf posts] (sync-groups {"in-lab" {:name "In Lab" :folder "Lab"}} nil)]
+      (ct/is (= 0 (:exit-code conf)))
+      (ct/is (empty? posts))))
+
+  (ct/testing "Every group is saved in one bulk update when a channel moves"
+    (let [[conf posts] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "true"})
+          [path params query-params multipart?] (first posts)]
+      (ct/is (= 0 (:exit-code conf)))
+      (ct/is (= 1 (count posts)))
+      (ct/is (= ["/channelgroups/_bulkUpdate" {"override" "false"} true] [path query-params multipart?]))
+      (ct/is (= "<set/>" (get params "removedChannelGroupsIds")))
+      (ct/is (= {"Lab" ["in-lab" "new"] "a/b: c" [] "Bare" []}
+                (members (filter #(= :channelGroup (:tag %))
+                                 (cz/children (mx/to-zip (get params "channelGroups")))))))))
+
+  (ct/testing "A rejected save fails the push"
+    (let [[conf] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "false"})]
+      (ct/is (= 1 (:exit-code conf))))))
+
 (comment
   (ct/deftest iterate-apis
     (ct/is (= "target/foo/blah.xm" (local-path-str "foo/blah.xml" "target")))))

@@ -32,7 +32,7 @@
 
 (defn- run-push
   "Exercise CLI parsing, file selection, uploads, and deployment with HTTP stubs."
-  [files flags {:keys [fail-at fail-body responses statuses action]
+  [files flags {:keys [fail-at fail-body responses statuses action groups]
                 :or {responses {} statuses changed-status-xml action "push"}}]
   (let [target (.toFile (Files/createTempDirectory "mirthsync-core-test-" (make-array FileAttribute 0)))
         requests (atom [])
@@ -65,7 +65,9 @@
                                        result))
                     http/fetch-all (fn [conf find-elements]
                                      (fail! :preprocessing)
-                                     (find-elements (xml/to-zip (if (= :channel-groups (:api conf)) "<set/>" "<list/>"))))
+                                     (find-elements (xml/to-zip (if (= :channel-groups (:api conf))
+                                                                  (or groups "<set/>")
+                                                                  "<list/>"))))
                     http/get-xml (fn [_ path]
                                    (swap! requests conj {:method :get :path path})
                                    (fail! :statuses)
@@ -486,3 +488,41 @@
         (is (= 0 (:exit-code result)))
         (is (= 2 (count (deploy-requests result))))))))
 
+
+(deftest pushed-channels-follow-their-group-folder
+  (let [groups "<list><channelGroup version=\"4.5.2\"><id>lab-id</id><name>Lab</name><revision>1</revision><channels/></channelGroup></list>"
+        group-saves (fn [result]
+                      (filter #(= "/channelgroups/_bulkUpdate" (:path %)) (:requests result)))
+        member-ids (fn [request]
+                     (zx/xml-> (xml/to-zip (get (:body request) "channelGroups"))
+                               :channelGroup :channels :channel :id zx/text))]
+    (testing "A channel pushed from a group folder is put in that group"
+      (let [result (run-push {"Channels/Lab/Channel.xml" channel-xml} [] {:groups groups})]
+        (is (= 0 (:exit-code result)))
+        (is (= 1 (count (group-saves result))))
+        (is (= ["channel-1"] (member-ids (first (group-saves result)))))))
+
+    (testing "-r on the channel alone still puts it in its group"
+      (let [result (run-push {"Channels/Lab/Channel.xml" channel-xml}
+                             ["-r" "Channels/Lab/Channel"] {:groups groups})]
+        (is (= 0 (:exit-code result)))
+        (is (= ["channel-1"] (member-ids (first (group-saves result)))))))
+
+    (testing "The groups are left alone when the channel is already where its folder says"
+      (let [result (run-push {"Channels/Default Group/Channel.xml" channel-xml} [] {:groups groups})]
+        (is (= 0 (:exit-code result)))
+        (is (empty? (group-saves result)))))
+
+    (testing "The groups disk mode keeps the groups as its files have them"
+      (let [result (run-push {"Channels/Lab/Channel.xml" channel-xml} ["-m" "groups"] {:groups groups})]
+        (is (empty? (group-saves result)))))
+
+    (testing "A rejected group save fails the push"
+      (let [result (run-push {"Channels/Lab/Channel.xml" channel-xml} []
+                             {:groups groups :responses {:channel-groups {:status 200 :body "false"}}})]
+        (is (= 1 (:exit-code result)))))
+
+    (testing "A failed group request fails the push"
+      (let [result (run-push {"Channels/Lab/Channel.xml" channel-xml} []
+                             {:groups groups :responses {:channel-groups {:status 500 :body "error"}}})]
+        (is (= 1 (:exit-code result)))))))

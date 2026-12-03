@@ -48,6 +48,11 @@
   [{:as app-conf {:as api} :api}]
   (mi/preprocess api app-conf))
 
+(def ^:private default-group-folder
+  "The folder of the channels and code templates that are in no group or
+  library."
+  "Default Group")
+
 (defn nested-file-path
   "Returns the nested xml file path for the provided api. 'Nested' means
   that the api xml may be part of a library or group and the path
@@ -66,7 +71,7 @@
     (str (mi/local-path api target) File/separator
          (if lib-name
            (str lib-name File/separator)
-           (str "Default Group" File/separator))
+           (str default-group-folder File/separator))
          (if (and lib-name (= "groups" disk-mode)) ; point to group/lib index xml if mode groups
            "index"
            (mf/safe-name (mi/find-name api el-loc)))
@@ -257,11 +262,32 @@
      (log/error (deploy-failure "There was an error deploying the channel." &throw-context))
      false)))
 
+(defn- channel-group-folder
+  "The name of the folder under Channels that the pushed channel's file
+  sits in (Channels/<folder>/<channel>.xml), or nil when the channel was
+  not read from a file directly inside such a folder."
+  [{:keys [el-loc target]}]
+  (when-let [^File file (ma/source-file el-loc)]
+    (let [folder (.getParentFile (.getCanonicalFile file))]
+      (when (= (some-> folder .getParentFile)
+               (.getCanonicalFile (File. ^String (mi/local-path :channels target))))
+        (.getName folder)))))
+
+(defn- track-channel-folder
+  "Records the group folder of a saved channel for sync-channel-groups,
+  when the push tracks them."
+  [api {:keys [el-loc pushed-channel-folders] :as app-conf}]
+  (when pushed-channel-folders
+    (when-let [folder (channel-group-folder app-conf)]
+      (swap! pushed-channel-folders assoc (mi/find-id api el-loc)
+             {:name (mi/find-name api el-loc) :folder folder}))))
+
 (defmethod mi/after-push :channels [api app-conf result]
   (if (true-200 result)
     ;; A channel that is saved but fails to deploy counts as a failed
     ;; push of that channel, so the command ends with a nonzero exit code.
-    (let [deployed? (cond
+    (let [_ (track-channel-folder api app-conf)
+          deployed? (cond
                       (:deploy app-conf)
                       (deploy-channel api app-conf)
 
@@ -358,6 +384,123 @@
    (catch Object _
      (log/error (deploy-failure "Error during deploy-changed:" &throw-context))
      false)))
+
+(defn- child-element
+  "The first child element of node with the given tag."
+  [node tag]
+  (some #(when (= tag (:tag %)) %) (:content node)))
+
+(defn- child-text
+  [node tag]
+  (first (:content (child-element node tag))))
+
+(defn- group-channel-ids
+  "The IDs of the channels a channelGroup element holds."
+  [group]
+  (->> (:content (child-element group :channels))
+       (filter #(= :channel (:tag %)))
+       (map #(child-text % :id))))
+
+(defn- update-group-channels
+  "Applies f to the content of the group's <channels> element, adding the
+  element when the group has none."
+  [group f]
+  (if (child-element group :channels)
+    (update group :content
+            (partial map #(if (= :channels (:tag %)) (update % :content f) %)))
+    (update group :content concat [(apply cdx/element :channels nil (f nil))])))
+
+(defn- regroup-channels
+  "Puts each channel of channel-folders, a map of channel ID to {:name
+  :folder}, in the group whose folder is named :folder, and takes it out of
+  every other group. A channel in the Default Group folder is taken out of
+  all groups. A channel whose folder names no group is left as it is.
+  Returns {:groups the updated channelGroup elements, :moves the channels
+  whose groups changed, :unknown the channels whose folder names no group}."
+  [groups channel-folders]
+  (let [group-by-folder (into {} (map (juxt #(mf/safe-name (child-text % :name)) identity))
+                              groups)
+        group-name (into {} (map (juxt #(child-text % :id) #(child-text % :name))) groups)
+        ;; channel ID -> ID of the group it belongs in, nil for no group
+        targets (into {} (keep (fn [[id {:keys [folder]}]]
+                                 (if-let [group (group-by-folder folder)]
+                                   [id (child-text group :id)]
+                                   (when (= default-group-folder folder) [id nil]))))
+                      channel-folders)
+        by-name (sort-by (comp :name val) channel-folders)
+        groups-of (fn [id] (set (keep #(when (some #{id} (group-channel-ids %))
+                                         (child-text % :id))
+                                      groups)))
+        moves (for [[id info] by-name
+                    :when (contains? targets id)
+                    :let [from (groups-of id)
+                          to (targets id)]
+                    :when (not= from (if to #{to} #{}))]
+                (assoc info
+                       :id id
+                       :from (if (seq from)
+                               (cs/join ", " (sort (map group-name from)))
+                               default-group-folder)
+                       :to (if to (group-name to) default-group-folder)))
+        regroup (fn [group]
+                  (let [group-id (child-text group :id)
+                        version (get-in group [:attrs :version])
+                        present (set (group-channel-ids group))
+                        belongs-elsewhere? #(and (= :channel (:tag %))
+                                                 (let [id (child-text % :id)]
+                                                   (and (contains? targets id)
+                                                        (not= group-id (targets id)))))
+                        added (for [[id _] by-name
+                                    :when (and (contains? targets id)
+                                               (= group-id (targets id))
+                                               (not (present id)))]
+                                (cdx/element :channel (when version {:version version})
+                                             (cdx/element :id nil id)
+                                             (cdx/element :revision nil "0")))]
+                    (update-group-channels group #(concat (remove belongs-elsewhere? %) added))))]
+    {:groups (map regroup groups)
+     :moves moves
+     :unknown (for [[id info] by-name :when (not (contains? targets id))] info)}))
+
+(defn sync-channel-groups
+  "Puts each channel the push saved in the group named by the folder its
+  file sits in (see track-channel-folder). Mirth keeps group membership in
+  the groups, not in the channels, so a channel added to or moved into a
+  group folder would otherwise stay where it was, or land in the Default
+  Group, unless the group's index.xml listed it and was pushed too. Saves
+  the groups only when a channel changes group. Returns app-conf, marked
+  failed when the groups could not be saved."
+  [{:keys [pushed-channel-folders] :as app-conf}]
+  (let [channel-folders (some-> pushed-channel-folders deref)]
+    (if (empty? channel-folders)
+      app-conf
+      (try+
+       (let [group-conf (assoc app-conf :api :channel-groups)
+             server-groups (filter #(= :channelGroup (:tag %))
+                                   (cz/children (mhttp/fetch-all group-conf identity)))
+             {:keys [groups moves unknown]} (regroup-channels server-groups channel-folders)]
+         (doseq [{:keys [name folder]} unknown]
+           (log/warnf (str "Channel '%s' is in the folder '%s', which matches no channel group "
+                           "on the server, so its group was left as it is. Push the group's "
+                           "index.xml to create the group.")
+                      name folder))
+         (if (empty? moves)
+           app-conf
+           (do
+             (doseq [{:keys [name from to]} moves]
+               (log/infof "Moving channel '%s' from group '%s' to '%s'" name from to))
+             (if (true-200 (mhttp/post-xml group-conf
+                                           (mi/post-path :channel-groups)
+                                           {"channelGroups" (mx/indent-str (apply cdx/element :set nil groups))
+                                            "removedChannelGroupsIds" "<set/>"}
+                                           (mi/query-params :channel-groups app-conf)
+                                           true))
+               app-conf
+               (do (log/error "Unable to save the channel groups.")
+                   (ma/push-failed app-conf))))))
+       (catch Object _
+         (log/error (deploy-failure "Unable to update the channel groups." &throw-context))
+         (ma/push-failed app-conf))))))
 
 (defmethod mi/pre-node-action :default [_ app-conf] app-conf)
 (defmethod mi/pre-node-action :code-template-libraries [_ app-conf]

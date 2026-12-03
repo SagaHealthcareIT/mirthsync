@@ -26,6 +26,91 @@
       (.getValue session-cookie))))
 
 ;; NOTE - it's important that some of these tests run in order
+(defn- channel-folders
+  "Channel file name (without .xml) -> the folder under Channels that it was
+  pulled into."
+  [dir]
+  (into {} (for [^java.io.File folder (.listFiles (io/file dir "Channels"))
+                 :when (.isDirectory folder)
+                 ^java.io.File file (.listFiles folder)
+                 :let [file-name (.getName file)]
+                 :when (and (.isFile file)
+                            (str/ends-with? file-name ".xml")
+                            (not= "index.xml" file-name))]
+             [(subs file-name 0 (- (count file-name) 4)) (.getName folder)])))
+
+(defn- test-channel-group-membership
+  "A pushed channel's group follows the folder its file is in, also when it
+  is pushed alone with --restrict-to-path. Leaves the server's channels and
+  groups as they were."
+  [repo-dir]
+  (let [work-dir (str repo-dir "-groups")
+        verify-dir (str repo-dir "-groups-verify")
+        channels-dir (build-path work-dir "Channels")
+        group "This is a group"
+        default-group "Default Group"
+        new-name "Group Membership Test"
+        new-id "6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b"
+        conf {:server "https://localhost:8443/api" :username "admin" :password "admin"
+              :ignore-cert-warnings true}
+        push (fn [& path]
+               (main-func "-s" "https://localhost:8443/api" "-u" "admin" "-p" "admin"
+                          "-t" work-dir "-i" "-f"
+                          "--restrict-to-path" (apply build-path "Channels" path) "push"))
+        placement (fn []
+                    (rm "-f" "--preserve-root" "--one-file-system" "-r" verify-dir)
+                    (is (= 0 (main-func "-s" "https://localhost:8443/api" "-u" "admin" "-p" "admin"
+                                        "-t" verify-dir "-i" "-f" "pull")))
+                    (channel-folders verify-dir))
+        move! (fn [channel from to]
+                (doseq [suffix [".xml" ""]
+                        :let [src (io/file channels-dir from (str channel suffix))]
+                        :when (.exists src)]
+                  (is (.renameTo src (io/file channels-dir to (str channel suffix))))))]
+    (rm "-f" "--preserve-root" "--one-file-system" "-r" work-dir)
+    (is (= 0 (main-func "-s" "https://localhost:8443/api" "-u" "admin" "-p" "admin"
+                        "-t" work-dir "-i" "-f" "pull")))
+    (is (= default-group (get (channel-folders work-dir) "Http 3080")))
+
+    ;; A new channel: a copy of one of the group's channels with its own ID
+    ;; and name, which the group's index.xml does not list.
+    (let [source (build-path channels-dir group "Hello DB Writer")
+          copy (build-path channels-dir group new-name)]
+      (cpu/copy-recursive source copy)
+      (spit (str copy ".xml")
+            (-> (slurp (str source ".xml"))
+                (str/replace-first #"<id>[^<]+</id>" (str "<id>" new-id "</id>"))
+                (str/replace-first "<name>Hello DB Writer</name>" (str "<name>" new-name "</name>")))))
+
+    (try
+      (testing "A new channel pushed alone from a group folder is put in that group"
+        (is (= 0 (push group new-name)))
+        (is (= group (get (placement) new-name))))
+
+      (testing "A channel moved from the Default Group folder into a group folder joins that group"
+        (move! "Http 3080" default-group group)
+        (is (= 0 (push group "Http 3080")))
+        (is (= group (get (placement) "Http 3080"))))
+
+      (testing "A channel moved back to the Default Group folder leaves its group"
+        (move! "Http 3080" group default-group)
+        (is (= 0 (push default-group "Http 3080")))
+        (is (= default-group (get (placement) "Http 3080"))))
+
+      (finally
+        ;; Delete the new channel, then restore the group's channel list
+        ;; from the index.xml pulled before the test.
+        (mhttp/with-authentication
+          conf
+          #(client/delete (str (:server conf) "/channels/" new-id)
+                          {:headers {"X-Requested-With" "XMLHttpRequest"}
+                           :insecure? true}))
+        (is (= 0 (push group "index.xml")))
+        (is (= {"Http 3080" default-group "Hello DB Writer" group}
+               (select-keys (placement) ["Http 3080" "Hello DB Writer"])))
+        (is (not (contains? (channel-folders verify-dir) new-name)))
+        (rm "-f" "--preserve-root" "--one-file-system" "-r" work-dir verify-dir)))))
+
 (defn test-integration
   [repo-dir baseline-dir version]
 
@@ -364,7 +449,10 @@
           "GlobalScripts directory should exist after successful pull")
 
       ;; Clean up
-      (rm "-f" "--preserve-root" "--one-file-system" "-r" token-repo-dir))))
+      (rm "-f" "--preserve-root" "--one-file-system" "-r" token-repo-dir)))
+
+  (testing "A pushed channel's group follows its folder"
+    (test-channel-group-membership repo-dir)))
 
 
 ;;;;; original approach till the proper diff params were found

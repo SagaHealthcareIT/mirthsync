@@ -52,7 +52,15 @@
                                conf-with-tracking (if (and (= "push" action) (:deploy-new conf-with-bulk-deploy) (:deploy-changed conf-with-bulk-deploy))
                                                       (assoc conf-with-bulk-deploy :pushed-channel-ids (atom []))
                                                       conf-with-bulk-deploy)
-                               processed-conf (api/iterate-apis conf-with-tracking (api/apis conf-with-tracking) action-fn)]
+                               ;; Track the group folder of each saved channel so that the
+                               ;; groups follow the folders after the push. In the backup and
+                               ;; groups disk modes a channel's group comes from the file it is in.
+                               conf-with-folders (if (and (= "push" action)
+                                                          (#{"items" "code"} (:disk-mode conf-with-tracking)))
+                                                   (assoc conf-with-tracking :pushed-channel-folders (atom {}))
+                                                   conf-with-tracking)
+                               processed-conf (api/sync-channel-groups
+                                               (api/iterate-apis conf-with-folders (api/apis conf-with-folders) action-fn))]
                            ;; After push with --deploy-all, deploy all channels
                            (when (and (= "push" action) (:deploy-all processed-conf))
                              (when (false? (api/deploy-all-channels processed-conf))
