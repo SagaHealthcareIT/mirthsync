@@ -457,7 +457,9 @@
   only read when a move needs that check.
 
   Returns {:groups the updated channelGroup elements, :moves the channels
-  whose groups change, :skipped the channels left as they are, each with a
+  whose groups change (:put-back? marks one placed although its group
+  changed on the server), :changed-group-ids the IDs of the groups those
+  moves change, :skipped the channels left as they are, each with a
   :reason of :unknown, :ambiguous or :changed-on-server}."
   [groups local-groups channel-folders force?]
   (let [local (fn [] (clojure.core/force local-groups))
@@ -496,7 +498,8 @@
                      (let [to-id (some-> (first matches) (child-text :id))
                            target (if to-id #{to-id} #{})
                            from (server-group-ids id)
-                           move (assoc channel :to-id to-id :from (names from) :to (names target))]
+                           move (assoc channel :to-id to-id :from-ids from
+                                       :from (names from) :to (names target))]
                        ;; The local index.xml files are read only past the
                        ;; first two clauses.
                        (cond
@@ -506,10 +509,15 @@
                          (let [pulled (local-group-ids id)
                                differing (into (cset/difference from pulled)
                                                (cset/difference pulled from))]
-                           (if (or (and (empty? from) (= target pulled))
-                                   (not-any? changed-on-server? differing))
-                             move
-                             (assoc move :reason :changed-on-server))))))))
+                           (cond
+                             (not-any? changed-on-server? differing) move
+                             ;; The server has the channel in no group and the
+                             ;; local index.xml files put it where its folder
+                             ;; does: a new or promoted channel, or one taken
+                             ;; out of its group on the server, which
+                             ;; :put-back? makes sync-channel-groups warn about.
+                             (and (empty? from) (= target pulled)) (assoc move :put-back? true)
+                             :else (assoc move :reason :changed-on-server))))))))
         decisions (keep decide (sort-by (comp :name val) channel-folders))
         moves (remove :reason decisions)
         ;; channel ID -> ID of the group it moves to, nil for no group
@@ -529,7 +537,8 @@
                                              (cdx/element :revision nil "0")))]
                     (update-group-channels group #(concat (remove belongs-elsewhere? %) added))))]
     {:groups (map regroup groups)
-     :moves (map #(select-keys % [:id :name :folder :from :to]) moves)
+     :moves (map #(select-keys % [:id :name :folder :from :to :put-back?]) moves)
+     :changed-group-ids (into (set (keep :to-id moves)) (mapcat :from-ids moves))
      :skipped (filter :reason decisions)}))
 
 (defn- skipped-channel-message
@@ -551,14 +560,48 @@
                  "the server since the last pull. Pull first, or push with -f to move it anyway.")
             name from to)))
 
+(defn- rewrite-local-indexes
+  "Writes the index.xml of each group in group-ids as a pull would, from the
+  groups the server has now, so that the next push compares against the
+  groups as this push left them. A group whose folder another group, or the
+  Default Group, also uses is left alone."
+  [app-conf group-ids]
+  (let [group-conf (-> app-conf
+                       (assoc :api :channel-groups :force true :restrict-to-path "")
+                       (dissoc :restrict-match?))
+        groups (filter #(= :channelGroup (:tag %))
+                       (cz/children (mhttp/fetch-all group-conf identity)))
+        folder-of #(mf/safe-name (child-text % :name))
+        shared-folder? (into #{default-group-folder}
+                             (keep (fn [[folder n]] (when (> n 1) folder)))
+                             (frequencies (map folder-of groups)))]
+    (doseq [group groups
+            :when (contains? group-ids (child-text group :id))
+            :let [group-name (child-text group :name)]]
+      (if (shared-folder? (folder-of group))
+        (log/warnf (str "The local index.xml of group '%s' was not updated, since another "
+                        "group uses the same folder. Pull to update it.")
+                   group-name)
+        (do (mx/serialize-node (assoc group-conf :el-loc (cz/xml-zip group)))
+            (log/infof "Updated the local index.xml of group '%s'" group-name))))))
+
+(defn- put-back-message
+  [{:keys [name to]}]
+  (format (str "Channel '%s' was put in group '%s', as its folder and the local index.xml say, "
+               "although the server had it in no group and '%s' changed there since the last "
+               "pull. If someone took the channel out of '%s' on purpose, pull and move its "
+               "files to Channels/Default Group.")
+          name to to to))
+
 (defn sync-channel-groups
   "Puts each channel the push saved in the group named by the folder its
   file sits in (see track-channel-folder). Mirth keeps group membership in
   the groups, not in the channels, so a channel added to or moved into a
   group folder would otherwise stay where it was, or land in the Default
   Group, unless the group's index.xml listed it and was pushed too. Saves
-  the groups only when a channel changes group. Without -f, a channel that
-  was moved on the server since the last pull stays where it is (see
+  the groups only when a channel changes group, then rewrites the local
+  index.xml of the groups it changed. Without -f, a channel that was moved
+  on the server since the last pull stays where it is (see
   regroup-channels). Returns app-conf, marked failed when the groups could
   not be saved."
   [{:keys [pushed-channel-folders force] :as app-conf}]
@@ -569,26 +612,43 @@
        (let [group-conf (assoc app-conf :api :channel-groups)
              server-groups (filter #(= :channelGroup (:tag %))
                                    (cz/children (mhttp/fetch-all group-conf identity)))
-             {:keys [groups moves skipped]} (regroup-channels server-groups
-                                                              (delay (local-groups app-conf))
-                                                              channel-folders
-                                                              force)]
+             {:keys [groups moves changed-group-ids skipped]}
+             (regroup-channels server-groups
+                               (delay (local-groups app-conf))
+                               channel-folders
+                               force)]
          (doseq [channel skipped]
            (log/warn (skipped-channel-message channel)))
-         (if (empty? moves)
+         (cond
+           (empty? moves)
            app-conf
+
+           (true-200 (mhttp/post-xml group-conf
+                                     (mi/post-path :channel-groups)
+                                     {"channelGroups" (mx/indent-str (apply cdx/element :set nil groups))
+                                      "removedChannelGroupsIds" "<set/>"}
+                                     (mi/query-params :channel-groups app-conf)
+                                     true))
            (do
+             ;; Moves are logged only once the server has them.
              (doseq [{:keys [name from to]} moves]
-               (log/infof "Moving channel '%s' from group '%s' to '%s'" name from to))
-             (if (true-200 (mhttp/post-xml group-conf
-                                           (mi/post-path :channel-groups)
-                                           {"channelGroups" (mx/indent-str (apply cdx/element :set nil groups))
-                                            "removedChannelGroupsIds" "<set/>"}
-                                           (mi/query-params :channel-groups app-conf)
-                                           true))
-               app-conf
-               (do (log/error "Unable to save the channel groups.")
-                   (ma/push-failed app-conf))))))
+               (log/infof "Moved channel '%s' from group '%s' to '%s'" name from to))
+             (doseq [channel (filter :put-back? moves)]
+               (log/warn (put-back-message channel)))
+             (try+
+              (rewrite-local-indexes app-conf changed-group-ids)
+              (catch Object _
+                (log/warn (deploy-failure (str "The channel groups were saved, but their local "
+                                               "index.xml files could not be updated. Pull to "
+                                               "update them.")
+                                          &throw-context))))
+             app-conf)
+
+           :else
+           (do (log/errorf "Unable to save the channel groups, so these channels were not moved: %s"
+                           (cs/join ", " (map #(format "'%s' (from '%s' to '%s')" (:name %) (:from %) (:to %))
+                                              moves)))
+               (ma/push-failed app-conf))))
        (catch Object _
          (log/error (deploy-failure "Unable to update the channel groups." &throw-context))
          (ma/push-failed app-conf))))))

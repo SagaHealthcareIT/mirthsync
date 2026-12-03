@@ -53,10 +53,15 @@
         new-id "6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b"
         conf {:server "https://localhost:8443/api" :username "admin" :password "admin"
               :ignore-cert-warnings true}
-        push (fn [& path]
-               (main-func "-s" "https://localhost:8443/api" "-u" "admin" "-p" "admin"
-                          "-t" work-dir "-i" "-f" "--update-channel-groups"
-                          "--restrict-to-path" (apply build-path "Channels" path) "push"))
+        push-with (fn [force-flags path]
+                    (apply main-func (concat ["-s" "https://localhost:8443/api" "-u" "admin" "-p" "admin"
+                                              "-t" work-dir "-i" "--update-channel-groups"]
+                                             force-flags
+                                             ["--restrict-to-path" (apply build-path "Channels" path)
+                                              "push"])))
+        push (fn [& path] (push-with ["-f"] path))
+        push-without-force (fn [& path] (push-with [] path))
+        index-file (io/file channels-dir group "index.xml")
         placement (fn []
                     (rm "-f" "--preserve-root" "--one-file-system" "-r" verify-dir)
                     (is (= 0 (main-func "-s" "https://localhost:8443/api" "-u" "admin" "-p" "admin"
@@ -82,34 +87,40 @@
                 (str/replace-first #"<id>[^<]+</id>" (str "<id>" new-id "</id>"))
                 (str/replace-first "<name>Hello DB Writer</name>" (str "<name>" new-name "</name>")))))
 
-    (try
-      (testing "A new channel pushed alone from a group folder is put in that group"
-        (is (= 0 (push group new-name)))
-        (is (= group (get (placement) new-name))))
+    (let [pulled-index (slurp index-file)]
+      (try
+        (testing "A new channel pushed alone from a group folder is put in that group"
+          (is (= 0 (push group new-name)))
+          (is (= group (get (placement) new-name)))
+          (testing "and the group's local index.xml is rewritten to list it"
+            (is (str/includes? (slurp index-file) new-id))))
 
-      (testing "A channel moved from the Default Group folder into a group folder joins that group"
-        (move! "Http 3080" default-group group)
-        (is (= 0 (push group "Http 3080")))
-        (is (= group (get (placement) "Http 3080"))))
+        (testing "A channel moved from the Default Group folder into a group folder joins that group"
+          (move! "Http 3080" default-group group)
+          (is (= 0 (push group "Http 3080")))
+          (is (= group (get (placement) "Http 3080"))))
 
-      (testing "A channel moved back to the Default Group folder leaves its group"
-        (move! "Http 3080" group default-group)
-        (is (= 0 (push default-group "Http 3080")))
-        (is (= default-group (get (placement) "Http 3080"))))
+        (testing "Without -f or a pull since, a channel the last push moved can be moved again"
+          ;; The last push rewrote the group's index.xml, so its new revision
+          ;; is not taken for a change made by someone else on the server.
+          (move! "Http 3080" group default-group)
+          (is (= 0 (push-without-force default-group "Http 3080")))
+          (is (= default-group (get (placement) "Http 3080"))))
 
-      (finally
-        ;; Delete the new channel, then restore the group's channel list
-        ;; from the index.xml pulled before the test.
-        (mhttp/with-authentication
-          conf
-          #(client/delete (str (:server conf) "/channels/" new-id)
-                          {:headers {"X-Requested-With" "XMLHttpRequest"}
-                           :insecure? true}))
-        (is (= 0 (push group "index.xml")))
-        (is (= {"Http 3080" default-group "Hello DB Writer" group}
-               (select-keys (placement) ["Http 3080" "Hello DB Writer"])))
-        (is (not (contains? (channel-folders verify-dir) new-name)))
-        (rm "-f" "--preserve-root" "--one-file-system" "-r" work-dir verify-dir)))))
+        (finally
+          ;; Delete the new channel, then restore the group's channel list
+          ;; from the index.xml pulled before the test.
+          (mhttp/with-authentication
+            conf
+            #(client/delete (str (:server conf) "/channels/" new-id)
+                            {:headers {"X-Requested-With" "XMLHttpRequest"}
+                             :insecure? true}))
+          (spit index-file pulled-index)
+          (is (= 0 (push group "index.xml")))
+          (is (= {"Http 3080" default-group "Hello DB Writer" group}
+                 (select-keys (placement) ["Http 3080" "Hello DB Writer"])))
+          (is (not (contains? (channel-folders verify-dir) new-name)))
+          (rm "-f" "--preserve-root" "--one-file-system" "-r" work-dir verify-dir))))))
 
 (defn test-integration
   [repo-dir baseline-dir version]

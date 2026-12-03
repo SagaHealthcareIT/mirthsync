@@ -521,8 +521,15 @@ pull, as the `index.xml` files show, is not moved, and a warning says so. Pull
 first, or push with `-f` to move it anyway. A channel that the server has in no
 group, such as a new one, is still put in its folder's group when the local
 `index.xml` files list it there or nowhere, so it can be promoted to another
-server with `-r`. An `index.xml` that cannot be read counts as changed on the
-server, and a warning names it.
+server with `-r`. If that group changed on the server since the last pull, a
+warning says so, since someone may have taken the channel out of it there. An
+`index.xml` that cannot be read counts as changed on the server, and a warning
+names it.
+
+Once the groups are saved, the push rewrites the local `index.xml` of each group
+it changed, as a pull would. The next push, without a pull in between, then
+sees those groups as they are on the server, and the changed files can be
+committed with the moved channels.
 
 ### Channel Deployment
 

@@ -11,6 +11,7 @@
             [mirthsync.cross-platform-utils :as cpu]
             [mirthsync.files :as mf]
             [mirthsync.fixture-tools :refer [build-path]]
+            [mirthsync.logging :as log]
             [mirthsync.xml :as mx]
             [slingshot.slingshot :refer [throw+]]))
 
@@ -628,7 +629,8 @@
 
   (ct/testing "A channel moved to another group folder leaves its old group"
     (let [folder (mf/safe-name "a/b: c")
-          {:keys [groups moves]} (regroup {"in-lab" {:name "In Lab" :folder folder}})]
+          {:keys [groups moves changed-group-ids]} (regroup {"in-lab" {:name "In Lab" :folder folder}})]
+      (ct/is (= #{"lab-id" "weird-id"} changed-group-ids))
       (ct/is (= [["Lab" "a/b: c"]] (map (juxt :from :to) moves)))
       (ct/is (= {"Lab" [] "a/b: c" ["in-lab"] "Bare" []} (members groups)))))
 
@@ -680,7 +682,7 @@
     ;; unchanged on the server.
     (let [local (assoc-in pulled-groups ["lab-id" :channel-ids] #{"in-lab" "new"})
           {:keys [moves skipped]} (regroup {"new" {:name "New" :folder "Lab"}} {:local local})]
-      (ct/is (= [["Default Group" "Lab"]] (map (juxt :from :to) moves)))
+      (ct/is (= [["Default Group" "Lab" nil]] (map (juxt :from :to :put-back?) moves)))
       (ct/is (empty? skipped))))
 
   (ct/testing "A channel the server has in no group goes where its folder and index.xml agree"
@@ -690,7 +692,7 @@
                     (assoc-in ["lab-id" :revision] "2")
                     (assoc-in ["lab-id" :channel-ids] #{"in-lab" "new"}))
           {:keys [moves skipped]} (regroup {"new" {:name "New" :folder "Lab"}} {:local local})]
-      (ct/is (= [["Default Group" "Lab"]] (map (juxt :from :to) moves)))
+      (ct/is (= [["Default Group" "Lab" true]] (map (juxt :from :to :put-back?) moves)))
       (ct/is (empty? skipped))))
 
   (ct/testing "The local index.xml files are not read when no check needs them"
@@ -772,8 +774,9 @@
 
 (defn- sync-groups
   "Runs sync-channel-groups with the groups on a stubbed server and the
-  given local index.xml files, and returns the resulting app-conf and the
-  POSTs it made."
+  given local index.xml files. Returns the resulting app-conf, the POSTs it
+  made, the files under the target afterwards (relative path -> content)
+  and what it logged."
   ([channel-folders post-response] (sync-groups channel-folders post-response {} false))
   ([channel-folders post-response index-files force?]
    (let [target (io/file (build-path "target" "sync-groups-test"))
@@ -793,7 +796,13 @@
                      mhttp/post-xml (fn [_ path params query-params multipart?]
                                       (swap! posts conj [path params query-params multipart?])
                                       post-response)]
-         [(ma/sync-channel-groups app-conf) @posts])
+         (let [out (java.io.StringWriter.)
+               conf (log/with-log-writers out out (ma/sync-channel-groups app-conf))
+               base (.toPath (.getCanonicalFile target))
+               files (into {} (for [^java.io.File f (file-seq (.getCanonicalFile target))
+                                    :when (.isFile f)]
+                                [(str (.relativize base (.toPath f))) (slurp f)]))]
+           [conf @posts files (str out)]))
        (finally
          (cpu/delete-recursive (.getPath target) :allowed-dir "target"))))))
 
@@ -809,8 +818,12 @@
       (ct/is (empty? posts))))
 
   (ct/testing "Every group is saved in one bulk update when a channel moves"
-    (let [[conf posts] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "true"})
+    (let [[conf posts files out] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "true"})
           [path params query-params multipart?] (first posts)]
+      (ct/is (re-find #"Moved channel 'New' from group 'Default Group' to 'Lab'" out))
+      (ct/testing "and the local index.xml of each group it changed is rewritten as a pull writes it"
+        (ct/is (= [(build-path "Channels" "Lab" "index.xml")] (keys files)))
+        (ct/is (= {"Lab" ["in-lab"]} (members [(cz/node (mx/to-zip (first (vals files))))]))))
       (ct/is (= 0 (:exit-code conf)))
       (ct/is (= 1 (count posts)))
       (ct/is (= ["/channelgroups/_bulkUpdate" {"override" "false"} true] [path query-params multipart?]))
@@ -818,9 +831,21 @@
       (ct/is (= {"Lab" ["in-lab" "new"] "a/b: c" [] "Bare" []}
                 (members (parse-groups (get params "channelGroups")))))))
 
-  (ct/testing "A rejected save fails the push"
-    (let [[conf] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "false"})]
-      (ct/is (= 1 (:exit-code conf)))))
+  (ct/testing "A rejected save fails the push and names the channels it did not move"
+    (let [[conf _ files out] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "false"})]
+      (ct/is (= 1 (:exit-code conf)))
+      (ct/is (re-find #"so these channels were not moved: 'New' \(from 'Default Group' to 'Lab'\)" out))
+      (ct/is (not (re-find #"Moved channel" out)))
+      (ct/is (empty? files))))
+
+  (ct/testing "A channel put back in a group that changed on the server is warned about"
+    ;; Lab was pulled at revision 2, listing `new`, which the server has in no group.
+    (let [index {"Channels/Lab/index.xml"
+                 "<channelGroup version=\"4.5.2\"><id>lab-id</id><name>Lab</name><revision>2</revision><channels><channel><id>new</id><revision>0</revision></channel></channels></channelGroup>"}
+          [conf posts _ out] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "true"} index false)]
+      (ct/is (= 0 (:exit-code conf)))
+      (ct/is (= 1 (count posts)))
+      (ct/is (re-find #"Channel 'New' was put in group 'Lab'.*changed there since the last pull" out))))
 
   (ct/testing "The local index.xml files show a server change, which only -f overrides"
     ;; Lab was pulled at revision 2 without in-lab; the server has it at 3 with in-lab.
