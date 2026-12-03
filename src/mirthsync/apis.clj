@@ -9,6 +9,7 @@
             [mirthsync.interfaces :as mi]
             [mirthsync.xml :as mx]
             [clojure.string :as cs]
+            [clojure.set :as cset]
             [mirthsync.http-client :as mhttp])
   (:use [slingshot.slingshot :only [try+]])
   (:import java.io.File))
@@ -268,8 +269,10 @@
   not read from a file directly inside such a folder."
   [{:keys [el-loc target]}]
   (when-let [^File file (ma/source-file el-loc)]
-    (let [folder (.getParentFile (.getCanonicalFile file))]
-      (when (= (some-> folder .getParentFile)
+    ;; The folder comes from the path as listed and only its parent is
+    ;; resolved, so a group folder that is a symbolic link keeps its own name.
+    (let [folder (.getParentFile (.getAbsoluteFile file))]
+      (when (= (some-> folder .getParentFile .getCanonicalFile)
                (.getCanonicalFile (File. ^String (mi/local-path :channels target))))
         (.getName folder)))))
 
@@ -410,38 +413,107 @@
             (partial map #(if (= :channels (:tag %)) (update % :content f) %)))
     (update group :content concat [(apply cdx/element :channels nil (f nil))])))
 
+(defn- read-local-group
+  "[group ID {:revision :channel-ids}] from a group's index.xml, or nil when
+  the file holds no channelGroup or cannot be read, which is logged. A group
+  whose index.xml cannot be read counts as changed on the server."
+  [^File file]
+  (try
+    (let [group (cz/node (mx/to-zip (slurp file)))]
+      (when (= :channelGroup (:tag group))
+        [(child-text group :id)
+         {:revision (child-text group :revision)
+          :channel-ids (set (group-channel-ids group))}]))
+    (catch Exception e
+      (log/warnf "Unable to read %s, so its group counts as changed on the server: %s"
+                 (.getPath file) (.getMessage e))
+      nil)))
+
+(defn- local-groups
+  "The groups as the local index.xml files under Channels have them, that
+  is as of the last pull or the user's own edits: a map of group ID to
+  {:revision :channel-ids}."
+  [{:keys [target]}]
+  (into {} (keep read-local-group)
+        (mi/api-files :channel-groups (mi/local-path :channel-groups target))))
+
 (defn- regroup-channels
   "Puts each channel of channel-folders, a map of channel ID to {:name
   :folder}, in the group whose folder is named :folder, and takes it out of
   every other group. A channel in the Default Group folder is taken out of
-  all groups. A channel whose folder names no group is left as it is.
+  all groups.
+
+  A channel is left as it is when its folder matches no group, or more than
+  one: two groups whose names give the same folder, or a group whose folder
+  is the Default Group folder. Unless force? is set, it is also left as it
+  is when its groups on the server are not the ones local-groups lists it
+  in, and a group that makes the difference changed on the server since its
+  local index.xml was written: the channel was moved there since the last
+  pull. A channel the server has in no group is still moved when the local
+  index.xml files put it where its folder does: it is new on the server, as
+  when it is promoted from the server the files were pulled from.
+
+  local-groups is a map as local-groups returns it, or a delay of one. It is
+  only read when a move needs that check.
+
   Returns {:groups the updated channelGroup elements, :moves the channels
-  whose groups changed, :unknown the channels whose folder names no group}."
-  [groups channel-folders]
-  (let [group-by-folder (into {} (map (juxt #(mf/safe-name (child-text % :name)) identity))
-                              groups)
-        group-name (into {} (map (juxt #(child-text % :id) #(child-text % :name))) groups)
-        ;; channel ID -> ID of the group it belongs in, nil for no group
-        targets (into {} (keep (fn [[id {:keys [folder]}]]
-                                 (if-let [group (group-by-folder folder)]
-                                   [id (child-text group :id)]
-                                   (when (= default-group-folder folder) [id nil]))))
-                      channel-folders)
-        by-name (sort-by (comp :name val) channel-folders)
-        groups-of (fn [id] (set (keep #(when (some #{id} (group-channel-ids %))
-                                         (child-text % :id))
+  whose groups change, :skipped the channels left as they are, each with a
+  :reason of :unknown, :ambiguous or :changed-on-server}."
+  [groups local-groups channel-folders force?]
+  (let [local (fn [] (clojure.core/force local-groups))
+        groups-by-folder (group-by #(mf/safe-name (child-text % :name)) groups)
+        group-by-id (into {} (map (juxt #(child-text % :id) identity)) groups)
+        names (fn [group-ids]
+                (if (seq group-ids)
+                  (cs/join ", " (sort (map #(child-text (group-by-id %) :name) group-ids)))
+                  default-group-folder))
+        server-group-ids (fn [id]
+                           (set (keep #(when (some #{id} (group-channel-ids %)) (child-text % :id))
                                       groups)))
-        moves (for [[id info] by-name
-                    :when (contains? targets id)
-                    :let [from (groups-of id)
-                          to (targets id)]
-                    :when (not= from (if to #{to} #{}))]
-                (assoc info
-                       :id id
-                       :from (if (seq from)
-                               (cs/join ", " (sort (map group-name from)))
-                               default-group-folder)
-                       :to (if to (group-name to) default-group-folder)))
+        local-group-ids (fn [id]
+                          (set (keep (fn [[group-id {:keys [channel-ids]}]]
+                                       (when (contains? channel-ids id) group-id))
+                                     (local))))
+        ;; A group with no local index.xml, or that the server no longer
+        ;; has, counts as changed.
+        changed-on-server? (fn [group-id]
+                             (not= (:revision (get (local) group-id))
+                                   (some-> (group-by-id group-id) (child-text :revision))))
+        decide (fn [[id {:keys [folder] :as info}]]
+                 (let [matches (groups-by-folder folder)
+                       default? (= default-group-folder folder)
+                       channel (assoc info :id id)]
+                   (cond
+                     (or (next matches) (and default? (seq matches)))
+                     (assoc channel :reason :ambiguous
+                            :candidates (cond->> (map #(str "'" (child-text % :name) "'") matches)
+                                          default? (cons "no group")))
+
+                     (and (empty? matches) (not default?))
+                     (assoc channel :reason :unknown)
+
+                     :else
+                     (let [to-id (some-> (first matches) (child-text :id))
+                           target (if to-id #{to-id} #{})
+                           from (server-group-ids id)
+                           move (assoc channel :to-id to-id :from (names from) :to (names target))]
+                       ;; The local index.xml files are read only past the
+                       ;; first two clauses.
+                       (cond
+                         (= from target) nil
+                         force? move
+                         :else
+                         (let [pulled (local-group-ids id)
+                               differing (into (cset/difference from pulled)
+                                               (cset/difference pulled from))]
+                           (if (or (and (empty? from) (= target pulled))
+                                   (not-any? changed-on-server? differing))
+                             move
+                             (assoc move :reason :changed-on-server))))))))
+        decisions (keep decide (sort-by (comp :name val) channel-folders))
+        moves (remove :reason decisions)
+        ;; channel ID -> ID of the group it moves to, nil for no group
+        targets (into {} (map (juxt :id :to-id)) moves)
         regroup (fn [group]
                   (let [group-id (child-text group :id)
                         version (get-in group [:attrs :version])
@@ -450,17 +522,34 @@
                                                  (let [id (child-text % :id)]
                                                    (and (contains? targets id)
                                                         (not= group-id (targets id)))))
-                        added (for [[id _] by-name
-                                    :when (and (contains? targets id)
-                                               (= group-id (targets id))
-                                               (not (present id)))]
+                        added (for [{:keys [id to-id]} moves
+                                    :when (and (= group-id to-id) (not (present id)))]
                                 (cdx/element :channel (when version {:version version})
                                              (cdx/element :id nil id)
                                              (cdx/element :revision nil "0")))]
                     (update-group-channels group #(concat (remove belongs-elsewhere? %) added))))]
     {:groups (map regroup groups)
-     :moves moves
-     :unknown (for [[id info] by-name :when (not (contains? targets id))] info)}))
+     :moves (map #(select-keys % [:id :name :folder :from :to]) moves)
+     :skipped (filter :reason decisions)}))
+
+(defn- skipped-channel-message
+  [{:keys [name folder reason candidates from to]}]
+  (case reason
+    :unknown
+    (format (str "Channel '%s' is in the folder '%s', which matches no channel group on the "
+                 "server, so its group was left as it is. Push the group's index.xml to "
+                 "create the group.")
+            name folder)
+
+    :ambiguous
+    (format (str "Channel '%s' is in the folder '%s', which matches more than one group on "
+                 "the server (%s), so its group was left as it is.")
+            name folder (cs/join ", " candidates))
+
+    :changed-on-server
+    (format (str "Channel '%s' was not moved from group '%s' to '%s': its groups changed on "
+                 "the server since the last pull. Pull first, or push with -f to move it anyway.")
+            name from to)))
 
 (defn sync-channel-groups
   "Puts each channel the push saved in the group named by the folder its
@@ -468,9 +557,11 @@
   the groups, not in the channels, so a channel added to or moved into a
   group folder would otherwise stay where it was, or land in the Default
   Group, unless the group's index.xml listed it and was pushed too. Saves
-  the groups only when a channel changes group. Returns app-conf, marked
-  failed when the groups could not be saved."
-  [{:keys [pushed-channel-folders] :as app-conf}]
+  the groups only when a channel changes group. Without -f, a channel that
+  was moved on the server since the last pull stays where it is (see
+  regroup-channels). Returns app-conf, marked failed when the groups could
+  not be saved."
+  [{:keys [pushed-channel-folders force] :as app-conf}]
   (let [channel-folders (some-> pushed-channel-folders deref)]
     (if (empty? channel-folders)
       app-conf
@@ -478,12 +569,12 @@
        (let [group-conf (assoc app-conf :api :channel-groups)
              server-groups (filter #(= :channelGroup (:tag %))
                                    (cz/children (mhttp/fetch-all group-conf identity)))
-             {:keys [groups moves unknown]} (regroup-channels server-groups channel-folders)]
-         (doseq [{:keys [name folder]} unknown]
-           (log/warnf (str "Channel '%s' is in the folder '%s', which matches no channel group "
-                           "on the server, so its group was left as it is. Push the group's "
-                           "index.xml to create the group.")
-                      name folder))
+             {:keys [groups moves skipped]} (regroup-channels server-groups
+                                                              (delay (local-groups app-conf))
+                                                              channel-folders
+                                                              force)]
+         (doseq [channel skipped]
+           (log/warn (skipped-channel-message channel)))
          (if (empty? moves)
            app-conf
            (do

@@ -56,6 +56,7 @@
                 :auto-commit false,
                 :git-init false,
                 :delete-orphaned false,
+                :update-channel-groups false,
                 :sort-unordered true}]
       (is (= conf (config ["-s" "https://localhost:8443/api/" "-u" "admin" "-p" "password"  "-t" "./tmp/" "push"])))))
 
@@ -81,6 +82,7 @@
                 :auto-commit false,
                 :git-init false,
                 :delete-orphaned false,
+                :update-channel-groups false,
                 :sort-unordered true}]
       (is (= conf (config ["-f" "-s" "https://localhost:8443/api" "-u" "admin" "-p" "password" "-t" "foo" "pull"])))))
 
@@ -94,6 +96,10 @@
   (testing "Delete-orphaned defaults to false"
     (let [conf (config ["-s" "https://localhost:8443/api" "-u" "admin" "-p" "password" "-t" "foo" "pull"])]
       (is (= false (:delete-orphaned conf)))))
+
+  (testing "Update-channel-groups flag is parsed correctly"
+    (let [conf (config ["-s" "https://localhost:8443/api" "-u" "admin" "-p" "password" "-t" "foo" "--update-channel-groups" "push"])]
+      (is (= true (:update-channel-groups conf)))))
 
   (testing "Deploy flag is parsed correctly"
     (let [conf (config ["-s" "https://localhost:8443/api" "-u" "admin" "-p" "password" "-t" "foo" "--deploy" "push"])]

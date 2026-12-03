@@ -55,7 +55,7 @@
               :ignore-cert-warnings true}
         push (fn [& path]
                (main-func "-s" "https://localhost:8443/api" "-u" "admin" "-p" "admin"
-                          "-t" work-dir "-i" "-f"
+                          "-t" work-dir "-i" "-f" "--update-channel-groups"
                           "--restrict-to-path" (apply build-path "Channels" path) "push"))
         placement (fn []
                     (rm "-f" "--preserve-root" "--one-file-system" "-r" verify-dir)

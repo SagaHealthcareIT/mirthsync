@@ -585,8 +585,16 @@
      </channelGroup>
    </list>")
 
-(defn- regroup-groups []
-  (filter #(= :channelGroup (:tag %)) (cz/children (mx/to-zip regroup-groups-xml))))
+(defn- parse-groups [xml]
+  (filter #(= :channelGroup (:tag %)) (cz/children (mx/to-zip xml))))
+
+(defn- regroup-groups [] (parse-groups regroup-groups-xml))
+
+(def ^:private pulled-groups
+  "The local index.xml files as a pull of regroup-groups-xml writes them."
+  {"lab-id" {:revision "3" :channel-ids #{"in-lab"}}
+   "weird-id" {:revision "1" :channel-ids #{}}
+   "bare-id" {:revision "1" :channel-ids #{}}})
 
 (defn- members
   "Group name -> IDs of the channels it holds."
@@ -597,14 +605,17 @@
                      (vec (cdzx/xml-> loc :channels :channel :id cdzx/text))])))
         groups))
 
-(defn- regroup [channel-folders]
-  (#'ma/regroup-channels (regroup-groups) channel-folders))
+(defn- regroup
+  ([channel-folders] (regroup channel-folders {}))
+  ([channel-folders {:keys [groups local force?]
+                     :or {groups (regroup-groups) local pulled-groups}}]
+   (#'ma/regroup-channels groups local channel-folders force?)))
 
 (ct/deftest regroup-channels-follows-folders
   (ct/testing "A channel already in its folder's group changes nothing"
-    (let [{:keys [groups moves unknown]} (regroup {"in-lab" {:name "In Lab" :folder "Lab"}})]
+    (let [{:keys [groups moves skipped]} (regroup {"in-lab" {:name "In Lab" :folder "Lab"}})]
       (ct/is (empty? moves))
-      (ct/is (empty? unknown))
+      (ct/is (empty? skipped))
       (ct/is (= {"Lab" ["in-lab"] "a/b: c" [] "Bare" []} (members groups)))))
 
   (ct/testing "A new channel is added to its folder's group, with the group's version"
@@ -631,25 +642,160 @@
       (ct/is (= ["new"] (get (members groups) "Bare")))))
 
   (ct/testing "A folder that names no group leaves the channel as it is"
-    (let [{:keys [groups moves unknown]} (regroup {"in-lab" {:name "In Lab" :folder "Nowhere"}})]
+    (let [{:keys [groups moves skipped]} (regroup {"in-lab" {:name "In Lab" :folder "Nowhere"}})]
       (ct/is (empty? moves))
-      (ct/is (= [{:name "In Lab" :folder "Nowhere"}] unknown))
+      (ct/is (= [[:unknown "In Lab" "Nowhere"]] (map (juxt :reason :name :folder) skipped)))
       (ct/is (= ["in-lab"] (get (members groups) "Lab"))))))
 
+(def ^:private moved-on-server
+  "Groups after someone put in-lab, which the pull left in the Default
+  Group, in Lab: Lab's revision went from 2 to 3."
+  {"lab-id" {:revision "2" :channel-ids #{}}
+   "weird-id" {:revision "1" :channel-ids #{}}
+   "bare-id" {:revision "1" :channel-ids #{}}})
+
+(ct/deftest regroup-channels-respects-server-changes
+  (ct/testing "Without -f, a channel moved on the server since the pull stays where it is"
+    (let [{:keys [groups moves skipped]} (regroup {"in-lab" {:name "In Lab" :folder "Default Group"}}
+                                                  {:local moved-on-server})]
+      (ct/is (empty? moves))
+      (ct/is (= [[:changed-on-server "Lab" "Default Group"]]
+                (map (juxt :reason :from :to) skipped)))
+      (ct/is (= ["in-lab"] (get (members groups) "Lab")))))
+
+  (ct/testing "With -f it is moved anyway"
+    (let [{:keys [groups moves skipped]} (regroup {"in-lab" {:name "In Lab" :folder "Default Group"}}
+                                                  {:local moved-on-server :force? true})]
+      (ct/is (= [["Lab" "Default Group"]] (map (juxt :from :to) moves)))
+      (ct/is (empty? skipped))
+      (ct/is (= [] (get (members groups) "Lab")))))
+
+  (ct/testing "A group that only the server has counts as changed"
+    (let [{:keys [skipped]} (regroup {"in-lab" {:name "In Lab" :folder "Default Group"}}
+                                     {:local (dissoc pulled-groups "lab-id")})]
+      (ct/is (= [:changed-on-server] (map :reason skipped)))))
+
+  (ct/testing "A change to the local index.xml alone is not a server change"
+    ;; The user listed `new` in Lab's index.xml without pushing it; Lab is
+    ;; unchanged on the server.
+    (let [local (assoc-in pulled-groups ["lab-id" :channel-ids] #{"in-lab" "new"})
+          {:keys [moves skipped]} (regroup {"new" {:name "New" :folder "Lab"}} {:local local})]
+      (ct/is (= [["Default Group" "Lab"]] (map (juxt :from :to) moves)))
+      (ct/is (empty? skipped))))
+
+  (ct/testing "A channel the server has in no group goes where its folder and index.xml agree"
+    ;; As when it is promoted with -r to a server whose groups have other
+    ;; revisions than the server the files were pulled from.
+    (let [local (-> pulled-groups
+                    (assoc-in ["lab-id" :revision] "2")
+                    (assoc-in ["lab-id" :channel-ids] #{"in-lab" "new"}))
+          {:keys [moves skipped]} (regroup {"new" {:name "New" :folder "Lab"}} {:local local})]
+      (ct/is (= [["Default Group" "Lab"]] (map (juxt :from :to) moves)))
+      (ct/is (empty? skipped))))
+
+  (ct/testing "The local index.xml files are not read when no check needs them"
+    (let [unreadable (delay (throw (Exception. "local index.xml read")))]
+      (ct/is (= [["Lab" "Default Group"]]
+                (map (juxt :from :to)
+                     (:moves (regroup {"in-lab" {:name "In Lab" :folder "Default Group"}}
+                                      {:local unreadable :force? true})))))
+      (ct/is (empty? (:moves (regroup {"in-lab" {:name "In Lab" :folder "Lab"}}
+                                      {:local unreadable}))))))
+
+  (ct/testing "A channel moved by an earlier push without a pull since is already in place"
+    (let [local (assoc-in pulled-groups ["lab-id" :revision] "2")
+          {:keys [moves skipped]} (regroup {"in-lab" {:name "In Lab" :folder "Lab"}} {:local local})]
+      (ct/is (empty? moves))
+      (ct/is (empty? skipped)))))
+
+(ct/deftest regroup-channels-skips-ambiguous-folders
+  (ct/testing "Two groups whose names give the same folder leave the channel as it is"
+    (let [groups (parse-groups
+                  "<list>
+                     <channelGroup><id>a</id><name>Lab</name><revision>1</revision>
+                       <channels><channel><id>c</id><revision>0</revision></channel></channels>
+                     </channelGroup>
+                     <channelGroup><id>b</id><name>Lab</name><revision>1</revision><channels/></channelGroup>
+                   </list>")
+          {:keys [moves skipped]} (regroup {"c" {:name "C" :folder "Lab"} "n" {:name "N" :folder "Lab"}}
+                                           {:groups groups :local {}})]
+      (ct/is (empty? moves))
+      (ct/is (= [[:ambiguous ["'Lab'" "'Lab'"]] [:ambiguous ["'Lab'" "'Lab'"]]]
+                (map (juxt :reason :candidates) skipped)))))
+
+  (ct/testing "A group named Default Group does not take the channels that are in no group"
+    (let [groups (parse-groups
+                  "<list>
+                     <channelGroup><id>d</id><name>Default Group</name><revision>1</revision>
+                       <channels><channel><id>grouped</id><revision>0</revision></channel></channels>
+                     </channelGroup>
+                   </list>")
+          {:keys [groups moves skipped]} (regroup {"grouped" {:name "Grouped" :folder "Default Group"}
+                                                   "ungrouped" {:name "Ungrouped" :folder "Default Group"}}
+                                                  {:groups groups :local {}})]
+      (ct/is (empty? moves))
+      (ct/is (= [[:ambiguous ["no group" "'Default Group'"]] [:ambiguous ["no group" "'Default Group'"]]]
+                (map (juxt :reason :candidates) skipped)))
+      (ct/is (= {"Default Group" ["grouped"]} (members groups))))))
+
+(ct/deftest channel-group-folder-keeps-symlinked-folder-names
+  (let [base (.getCanonicalFile (io/file (build-path "target" "channel-group-folder-test")))
+        target (io/file base "repo")
+        shared (io/file base "shared" "lab")
+        channel-file (io/file target "Channels" "Lab" "C.xml")
+        folder-of (fn [^java.io.File file]
+                    (#'ma/channel-group-folder
+                     {:target (.getPath target)
+                      :el-loc (vary-meta (mx/to-zip "<channel><id>c</id></channel>")
+                                         assoc :mirthsync.actions/source-file file)}))]
+    (when (.exists base) (cpu/delete-recursive (.getPath base) :allowed-dir "target"))
+    (try
+      (.mkdirs shared)
+      (.mkdirs (io/file target "Channels"))
+      (spit (io/file shared "C.xml") "<channel/>")
+      (java.nio.file.Files/createSymbolicLink (.toPath (io/file target "Channels" "Lab"))
+                                              (.toPath shared)
+                                              (make-array java.nio.file.attribute.FileAttribute 0))
+      (ct/testing "A channel in a symlinked group folder gets the link's name"
+        (ct/is (= "Lab" (folder-of channel-file))))
+      (ct/testing "A channel directly under Channels has no group folder"
+        (ct/is (nil? (folder-of (io/file target "Channels" "C.xml")))))
+      (ct/testing "A channel read from no file has no group folder"
+        (ct/is (nil? (#'ma/channel-group-folder {:target (.getPath target)
+                                                 :el-loc (mx/to-zip "<channel/>")}))))
+      (catch UnsupportedOperationException _
+        (println "Skipping the symlink test: this file system has no symbolic links"))
+      (catch java.nio.file.FileSystemException _
+        (println "Skipping the symlink test: symbolic links cannot be created here"))
+      (finally
+        (cpu/delete-recursive (.getPath base) :allowed-dir "target")))))
+
 (defn- sync-groups
-  "Runs sync-channel-groups with the groups on a stubbed server and returns
-  the resulting app-conf and the POSTs it made."
-  [channel-folders post-response]
-  (let [posts (atom [])
-        app-conf {:server "https://test.invalid/api" :exit-code 0
-                  :pushed-channel-folders (atom channel-folders)}]
-    (with-redefs [mhttp/fetch-all (fn [conf find-elements]
-                                    (ct/is (= :channel-groups (:api conf)))
-                                    (find-elements (mx/to-zip regroup-groups-xml)))
-                  mhttp/post-xml (fn [_ path params query-params multipart?]
-                                   (swap! posts conj [path params query-params multipart?])
-                                   post-response)]
-      [(ma/sync-channel-groups app-conf) @posts])))
+  "Runs sync-channel-groups with the groups on a stubbed server and the
+  given local index.xml files, and returns the resulting app-conf and the
+  POSTs it made."
+  ([channel-folders post-response] (sync-groups channel-folders post-response {} false))
+  ([channel-folders post-response index-files force?]
+   (let [target (io/file (build-path "target" "sync-groups-test"))
+         posts (atom [])
+         app-conf {:server "https://test.invalid/api" :exit-code 0 :force force?
+                   :target (.getPath target)
+                   :pushed-channel-folders (atom channel-folders)}]
+     (when (.exists target) (cpu/delete-recursive (.getPath target) :allowed-dir "target"))
+     (doseq [[path content] index-files]
+       (let [file (io/file target path)]
+         (io/make-parents file)
+         (spit file content)))
+     (try
+       (with-redefs [mhttp/fetch-all (fn [conf find-elements]
+                                       (ct/is (= :channel-groups (:api conf)))
+                                       (find-elements (mx/to-zip regroup-groups-xml)))
+                     mhttp/post-xml (fn [_ path params query-params multipart?]
+                                      (swap! posts conj [path params query-params multipart?])
+                                      post-response)]
+         [(ma/sync-channel-groups app-conf) @posts])
+       (finally
+         (cpu/delete-recursive (.getPath target) :allowed-dir "target"))))))
 
 (ct/deftest sync-channel-groups-saves-only-moves
   (ct/testing "Nothing is fetched or saved when no channel was pushed"
@@ -670,12 +816,38 @@
       (ct/is (= ["/channelgroups/_bulkUpdate" {"override" "false"} true] [path query-params multipart?]))
       (ct/is (= "<set/>" (get params "removedChannelGroupsIds")))
       (ct/is (= {"Lab" ["in-lab" "new"] "a/b: c" [] "Bare" []}
-                (members (filter #(= :channelGroup (:tag %))
-                                 (cz/children (mx/to-zip (get params "channelGroups")))))))))
+                (members (parse-groups (get params "channelGroups")))))))
 
   (ct/testing "A rejected save fails the push"
     (let [[conf] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "false"})]
-      (ct/is (= 1 (:exit-code conf))))))
+      (ct/is (= 1 (:exit-code conf)))))
+
+  (ct/testing "The local index.xml files show a server change, which only -f overrides"
+    ;; Lab was pulled at revision 2 without in-lab; the server has it at 3 with in-lab.
+    (let [index {"Channels/Lab/index.xml"
+                 "<channelGroup version=\"4.5.2\"><id>lab-id</id><name>Lab</name><revision>2</revision><channels/></channelGroup>"}
+          folders {"in-lab" {:name "In Lab" :folder "Default Group"}}
+          [conf posts] (sync-groups folders {:status 200 :body "true"} index false)
+          [forced-conf forced-posts] (sync-groups folders {:status 200 :body "true"} index true)]
+      (ct/is (= 0 (:exit-code conf)))
+      (ct/is (empty? posts))
+      (ct/is (= 0 (:exit-code forced-conf)))
+      (ct/is (= 1 (count forced-posts)))
+      (ct/is (= {"override" "true"} (nth (first forced-posts) 2)))
+      (ct/is (= [] (get (members (parse-groups (get (second (first forced-posts)) "channelGroups"))) "Lab")))))
+
+  (ct/testing "An index.xml that cannot be read does not stop the moves it has no part in"
+    (let [[conf posts] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "true"}
+                                    {"Channels/Billing/index.xml" "<channelGroup><id>billing"} false)]
+      (ct/is (= 0 (:exit-code conf)))
+      (ct/is (= 1 (count posts)))))
+
+  (ct/testing "A group whose index.xml cannot be read counts as changed on the server"
+    (let [[conf posts] (sync-groups {"in-lab" {:name "In Lab" :folder "Default Group"}}
+                                    {:status 200 :body "true"}
+                                    {"Channels/Lab/index.xml" "<<<<<<< HEAD"} false)]
+      (ct/is (= 0 (:exit-code conf)))
+      (ct/is (empty? posts)))))
 
 (comment
   (ct/deftest iterate-apis
