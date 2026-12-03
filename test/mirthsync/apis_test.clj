@@ -2,6 +2,7 @@
   (:require [clojure.data :as cd]
             [clojure.data.zip.xml :as cdzx]
             [clojure.java.io :as io]
+            [clojure.string :as cs]
             [clojure.test :as ct]
             [clojure.zip :as cz]
             [mirthsync.apis :as ma]
@@ -621,7 +622,8 @@
 
   (ct/testing "A new channel is added to its folder's group, with the group's version"
     (let [{:keys [groups moves]} (regroup {"new" {:name "New" :folder "Lab"}})]
-      (ct/is (= [{:id "new" :name "New" :folder "Lab" :from "Default Group" :to "Lab"}] moves))
+      (ct/is (= [{:id "new" :name "New" :folder "Lab" :from "Default Group" :to "Lab"}]
+                (map #(select-keys % [:id :name :folder :from :to]) moves)))
       (ct/is (= ["in-lab" "new"] (get (members groups) "Lab")))
       (ct/is (= "4.5.2" (-> (cz/xml-zip (first groups))
                             (cdzx/xml1-> :channels :channel :id (cdzx/text= "new"))
@@ -779,6 +781,8 @@
   and what it logged."
   ([channel-folders post-response] (sync-groups channel-folders post-response {} false))
   ([channel-folders post-response index-files force?]
+   (sync-groups channel-folders post-response index-files force? regroup-groups-xml))
+  ([channel-folders post-response index-files force? server-after]
    (let [target (io/file (build-path "target" "sync-groups-test"))
          posts (atom [])
          app-conf {:server "https://test.invalid/api" :exit-code 0 :force force?
@@ -790,9 +794,10 @@
          (io/make-parents file)
          (spit file content)))
      (try
+       ;; The server has regroup-groups-xml until the save, server-after after it.
        (with-redefs [mhttp/fetch-all (fn [conf find-elements]
                                        (ct/is (= :channel-groups (:api conf)))
-                                       (find-elements (mx/to-zip regroup-groups-xml)))
+                                       (find-elements (mx/to-zip (if (seq @posts) server-after regroup-groups-xml))))
                      mhttp/post-xml (fn [_ path params query-params multipart?]
                                       (swap! posts conj [path params query-params multipart?])
                                       post-response)]
@@ -821,9 +826,9 @@
     (let [[conf posts files out] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "true"})
           [path params query-params multipart?] (first posts)]
       (ct/is (re-find #"Moved channel 'New' from group 'Default Group' to 'Lab'" out))
-      (ct/testing "and the local index.xml of each group it changed is rewritten as a pull writes it"
-        (ct/is (= [(build-path "Channels" "Lab" "index.xml")] (keys files)))
-        (ct/is (= {"Lab" ["in-lab"]} (members [(cz/node (mx/to-zip (first (vals files))))]))))
+      (ct/testing "and no local index.xml is created for a group the target does not have"
+        (ct/is (empty? files))
+        (ct/is (re-find #"Group 'Lab' has no readable local index.xml, so none was updated" out)))
       (ct/is (= 0 (:exit-code conf)))
       (ct/is (= 1 (count posts)))
       (ct/is (= ["/channelgroups/_bulkUpdate" {"override" "false"} true] [path query-params multipart?]))
@@ -873,6 +878,63 @@
                                     {"Channels/Lab/index.xml" "<<<<<<< HEAD"} false)]
       (ct/is (= 0 (:exit-code conf)))
       (ct/is (empty? posts)))))
+
+(def ^:private lab-after-save
+  "regroup-groups-xml as the server has it once `new` is added to Lab."
+  (-> regroup-groups-xml
+      (cs/replace "<revision>3</revision>" "<revision>4</revision>")
+      (cs/replace "<channel version=\"4.5.2\"><id>in-lab</id><revision>0</revision></channel>"
+                  "<channel version=\"4.5.2\"><id>in-lab</id><revision>0</revision></channel><channel version=\"4.5.2\"><id>new</id><revision>0</revision></channel>")))
+
+(defn- lab-index
+  "Lab's local index.xml at the given revision, with a description of its
+  own and the given channels."
+  [revision & channel-ids]
+  (str "<?xml version=\"1.0\" encoding=\"UTF-8\"?><channelGroup version=\"4.5.2\"><id>lab-id</id><name>Lab</name>"
+       "<revision>" revision "</revision><description>Edited locally</description><channels>"
+       (apply str (map #(str "<channel version=\"4.5.2\"><id>" % "</id><revision>0</revision></channel>")
+                       channel-ids))
+       "</channels></channelGroup>"))
+
+(defn- local-lab [files]
+  (let [group (cz/xml-zip (cz/node (mx/to-zip (get files (build-path "Channels" "Lab" "index.xml")))))]
+    {:revision (cdzx/xml1-> group :revision cdzx/text)
+     :description (cdzx/xml1-> group :description cdzx/text)
+     :channels (vec (cdzx/xml-> group :channels :channel :id cdzx/text))}))
+
+(ct/deftest sync-channel-groups-updates-local-indexes
+  (ct/testing "Only the moves are applied to an up-to-date local index.xml, which takes the new revision"
+    (let [[conf _ files out] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "true"}
+                                          {"Channels/Lab/index.xml" (lab-index 3 "in-lab")} false
+                                          lab-after-save)]
+      (ct/is (= 0 (:exit-code conf)))
+      (ct/is (= {:revision "4" :description "Edited locally" :channels ["in-lab" "new"]} (local-lab files)))
+      (ct/is (re-find #"Updated .*index.xml\n" out))))
+
+  (ct/testing "A local index.xml behind the server keeps its revision and gets only the moves"
+    ;; Someone else added `other` to Lab since the pull: the local file does
+    ;; not take it in, and its old revision lets the next push notice.
+    (let [after (cs/replace lab-after-save "<id>new</id>" "<id>new</id></channel><channel><id>other</id>")
+          [conf _ files out] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "true"}
+                                          {"Channels/Lab/index.xml" (lab-index 2 "in-lab")} false
+                                          after)]
+      (ct/is (= 0 (:exit-code conf)))
+      (ct/is (= {:revision "2" :description "Edited locally" :channels ["in-lab" "new"]} (local-lab files)))
+      (ct/is (re-find #"keeping its revision, since group 'Lab' also changed on the server" out))))
+
+  (ct/testing "A channel moved out of a group is taken out of its local index.xml"
+    (let [[_ _ files] (sync-groups {"in-lab" {:name "In Lab" :folder "Default Group"}} {:status 200 :body "true"}
+                                   {"Channels/Lab/index.xml" (lab-index 3 "in-lab")} false)]
+      (ct/is (= {:revision "3" :description "Edited locally" :channels []} (local-lab files)))))
+
+  (ct/testing "Two local index.xml files with the same group are both left alone"
+    (let [index (lab-index 3 "in-lab")
+          [conf _ files out] (sync-groups {"new" {:name "New" :folder "Lab"}} {:status 200 :body "true"}
+                                          {"Channels/Lab/index.xml" index "Channels/Lab copy/index.xml" index}
+                                          false lab-after-save)]
+      (ct/is (= 0 (:exit-code conf)))
+      (ct/is (= #{index} (set (vals files))))
+      (ct/is (re-find #"More than one local index.xml holds group 'Lab'" out)))))
 
 (comment
   (ct/deftest iterate-apis

@@ -526,10 +526,14 @@ warning says so, since someone may have taken the channel out of it there. An
 `index.xml` that cannot be read counts as changed on the server, and a warning
 names it.
 
-Once the groups are saved, the push rewrites the local `index.xml` of each group
-it changed, as a pull would. The next push, without a pull in between, then
-sees those groups as they are on the server, and the changed files can be
-committed with the moved channels.
+Once the groups are saved, the push applies its moves to the local `index.xml`
+of each group it changed, and keeps any other change in those files. The file
+takes the group's new revision when it was up to date. If someone else also
+changed the group on the server since the last pull, it keeps its revision, so
+the next push still notices. The next push, without a pull in between, then
+does not take this push's moves for someone else's, and the changed files can
+be committed with the moved channels. A group with no local `index.xml` is not
+given one.
 
 ### Channel Deployment
 
